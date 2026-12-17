@@ -1,0 +1,106 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --sf-bg-canvas: #F5F5F5;
+    --sf-bg-rail: #F0F0F0;
+    --sf-bg-surface: #FFFFFF;
+    --sf-border: #E0E0E0;
+    --sf-border-subtle: #EAEAEA;
+    --sf-text-primary: #242424;
+    --sf-text-secondary: #616161;
+    --sf-text-muted: #707070;
+    --sf-accent: #0078D4;
+    --sf-accent-hover: #106EBE;
+    --sf-accent-tint: #EBF3FC;
+    --sf-green-bg: #DFF6DD;
+    --sf-green-fg: #107C10;
+    --sf-amber-bg: #FFF4CE;
+    --sf-amber-fg: #8A5300;
+    --sf-red-bg: #FDE7E9;
+    --sf-red-fg: #C50F1F;
+  }
+
+  body {
+    font-family: "Segoe UI", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    background-color: var(--sf-bg-canvas);
+    color: var(--sf-text-primary);
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  code, pre, .font-mono {
+    font-family: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp Fluent scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D1D1D1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B3B3B3;
+}
+
+/* React Flow Fluent Overrides */
+.react-flow {
+  color-scheme: light !important;
+  --xy-background-color: #FFFFFF;
+  --xy-background-color-default: #FFFFFF;
+  background-color: #FFFFFF !important;
+}
+
+.react-flow__background {
+  background-color: #FFFFFF !important;
+}
+
+.react-flow__node {
+  border-radius: 8px;
+}
+
+.react-flow__handle {
+  width: 10px !important;
+  height: 10px !important;
+  background: #6E829B !important;
+  border: 2px solid #FFFFFF !important;
+  box-shadow: 0 0 0 1px #94A3B8;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease;
+}
+
+.react-flow__handle:hover {
+  background: #0078D4 !important;
+  transform: scale(1.2);
+}
+
+.react-flow__edge-path {
+  stroke: #7A8FA6;
+  stroke-width: 1.8;
+}
+
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke: #0078D4;
+  stroke-width: 2.2;
+}
+
+.react-flow__attribution {
+  display: none !important;
+}

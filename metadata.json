@@ -1,0 +1,6 @@
+{
+  "name": "SignalFlow Studio v1.0",
+  "description": "Visual time-series signal ingestion, digital signal processing (DSP), anomaly detection, and dual-mode edge/API deployment workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
