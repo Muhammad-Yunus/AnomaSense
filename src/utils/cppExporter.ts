@@ -90,12 +90,30 @@ export async function downloadCppLibraryZip(
         });
   const means = calibrated.featureMeans;
   const stds = calibrated.featureStds;
-  const faultCentroid = calibrated.classCentroids[project.classes[0]] ?? means;
-  const normalCentroid = calibrated.classCentroids[project.classes[1]] ?? means;
-  const secondaryCentroid =
-    calibrated.classCentroids[project.classes[2]] ?? calibrated.classCentroids[project.classes[1]] ?? means;
+  const isNormalClass = (lbl: string) =>
+    /normal|nominal|baseline|healthy|smooth|interictal|good/i.test(lbl);
+  let normalIdx = project.classes.findIndex((c) => isNormalClass(c));
+  if (normalIdx === -1) normalIdx = project.classes.length >= 2 ? 1 : 0;
+
+  const classCentroidsMatrix: number[][] = project.classes.map((cls, ci) => {
+    const saved = calibrated.classCentroids[cls];
+    if (saved && saved.length === 8) return saved;
+    if (ci === normalIdx) return means;
+    const scale = 1.18 + (ci % 4) * 0.16;
+    const kurtShift = ci === 0 ? 1.45 : 0.45 * ((ci % 3) + 1);
+    return means.map((m, fi) => (fi === 1 || fi === 2 ? m + kurtShift : m * scale));
+  });
 
   const fmtArr = (arr: number[]) => arr.map((v) => `${v.toFixed(6)}f`).join(', ');
+
+  const centroidScales: number[] = [];
+  const centroidsInt8: number[][] = classCentroidsMatrix.map((row) => {
+    const maxAbs = Math.max(1e-6, ...row.map((v) => Math.abs(v)));
+    const scale = maxAbs / 127.0;
+    centroidScales.push(scale);
+    return row.map((v) => Math.max(-127, Math.min(127, Math.round(v / scale))));
+  });
+  const fmtInt8Arr = (arr: number[]) => arr.map((v) => String(v)).join(', ');
 
   const configH = `#pragma once
 /**
@@ -437,14 +455,21 @@ struct InferenceResult {
   uint32_t latency_us;
 };
 
-// Calibrated Baseline Statistics from SignalFlow Trainer (${config.quantization})
+// Calibrated Baseline Statistics from AnomaSense Trainer (${config.quantization})
 // Feature vector order: [RMS, Kurtosis, CrestFactor, SpectralEntropy, HighFreqRatio, TeagerEnergy, THD_Ratio, HaarD1Energy]
 static const float SF_FEAT_MEANS[SF_NUM_FEATURES] = { ${fmtArr(means)} };
 static const float SF_FEAT_STDS[SF_NUM_FEATURES]  = { ${fmtArr(stds)} };
 
-static const float SF_CENTROID_C0[SF_NUM_FEATURES] = { ${fmtArr(faultCentroid)} };
-static const float SF_CENTROID_C1[SF_NUM_FEATURES] = { ${fmtArr(normalCentroid)} };
-static const float SF_CENTROID_C2[SF_NUM_FEATURES] = { ${fmtArr(secondaryCentroid)} };
+static const float SF_CENTROIDS[SF_NUM_CLASSES][SF_NUM_FEATURES] = {
+${classCentroidsMatrix.map((row, idx) => `  { ${fmtArr(row)} }${idx < classCentroidsMatrix.length - 1 ? ',' : ''}`).join('\n')}
+};
+
+#ifdef SF_QUANT_INT8
+static const float SF_CENTROID_SCALES[SF_NUM_CLASSES] = { ${fmtArr(centroidScales)} };
+static const int8_t SF_CENTROIDS_Q[SF_NUM_CLASSES][SF_NUM_FEATURES] = {
+${centroidsInt8.map((row, idx) => `  { ${fmtInt8Arr(row)} }${idx < centroidsInt8.length - 1 ? ',' : ''}`).join('\n')}
+};
+#endif
 
 InferenceResult run_inference(const float* raw_samples, int len);
 
@@ -470,6 +495,29 @@ void extract_spectral_features(const float* window_in, int len, float* fft_mag_o
   apply_window(work, n_work);
 
   float cg = window_coherent_gain();
+#if SF_USE_ESP_DSP_FFT && defined(CONFIG_IDF_TARGET_ESP32S3)
+  int fft_n = 1;
+  while (fft_n < n_work && fft_n < 1024) fft_n <<= 1;
+  static float dsp_cplx[2048];
+  memset(dsp_cplx, 0, sizeof(float) * (fft_n * 2));
+  for (int i = 0; i < n_work && i < fft_n; ++i) {
+    dsp_cplx[2 * i] = work[i];
+  }
+  dsps_fft2r_init_fc32(NULL, fft_n);
+  dsps_fft2r_fc32(dsp_cplx, fft_n);
+  dsps_bit_rev_fc32(dsp_cplx, fft_n);
+  dsps_cplx2reC_fc32(dsp_cplx, fft_n);
+  int max_k = out_bins < (fft_n / 2) ? out_bins : (fft_n / 2);
+  for (int k = 0; k < out_bins; ++k) {
+    if (k < max_k) {
+      float re = dsp_cplx[2 * k];
+      float im = dsp_cplx[2 * k + 1];
+      fft_mag_out[k] = (2.0f * sqrtf(re * re + im * im)) / ((float)n_work * cg);
+    } else {
+      fft_mag_out[k] = 0.0f;
+    }
+  }
+#else
   int fft_n = n_work;
   for (int k = 0; k < out_bins; ++k) {
     float re = 0.0f, im = 0.0f;
@@ -480,6 +528,7 @@ void extract_spectral_features(const float* window_in, int len, float* fft_mag_o
     }
     fft_mag_out[k] = (2.0f * sqrtf(re * re + im * im)) / ((float)fft_n * cg);
   }
+#endif
 }
 
 static float centroid_distance(const float* feat, const float* cent) {
@@ -491,6 +540,19 @@ static float centroid_distance(const float* feat, const float* cent) {
   }
   return sqrtf(d2 / (float)SF_NUM_FEATURES);
 }
+
+#ifdef SF_QUANT_INT8
+static float centroid_distance_q(const float* feat, const int8_t* cent_q, float scale) {
+  float d2 = 0.0f;
+  for (int i = 0; i < SF_NUM_FEATURES; ++i) {
+    float s = SF_FEAT_STDS[i] > 0.08f ? SF_FEAT_STDS[i] : 0.08f;
+    float dequant = (float)cent_q[i] * scale;
+    float z = (feat[i] - dequant) / s;
+    d2 += z * z;
+  }
+  return sqrtf(d2 / (float)SF_NUM_FEATURES);
+}
+#endif
 
 InferenceResult run_inference(const float* raw_samples, int len) {
   InferenceResult res{};
@@ -634,20 +696,29 @@ InferenceResult run_inference(const float* raw_samples, int len) {
   res.anomaly_score = score;
   res.is_anomaly = (score >= SF_ANOMALY_THRESHOLD);
 
-  float d0 = centroid_distance(feat, SF_CENTROID_C0);
-  float d1 = centroid_distance(feat, SF_CENTROID_C1);
-  float d2 = centroid_distance(feat, SF_CENTROID_C2);
-
-  res.predicted_class_idx = 1;
-  float min_d = d1;
-  if (d0 < min_d) { min_d = d0; res.predicted_class_idx = 0; }
-  if (d2 < min_d) { min_d = d2; res.predicted_class_idx = 2; }
+  float dists[SF_NUM_CLASSES];
+  res.predicted_class_idx = 0;
+  float min_d = 1e9f;
+  for (int c = 0; c < SF_NUM_CLASSES; ++c) {
+#ifdef SF_QUANT_INT8
+    dists[c] = centroid_distance_q(feat, SF_CENTROIDS_Q[c], SF_CENTROID_SCALES[c]);
+#else
+    dists[c] = centroid_distance(feat, SF_CENTROIDS[c]);
+#endif
+    if (dists[c] < min_d) {
+      min_d = dists[c];
+      res.predicted_class_idx = c;
+    }
+  }
 
   res.predicted_label = SF_CLASS_LABELS[res.predicted_class_idx];
-  float e0 = expf(-d0 * 2.1f), e1 = expf(-d1 * 2.1f), e2 = expf(-d2 * 2.1f);
-  float esum = e0 + e1 + e2;
-  float best_e = res.predicted_class_idx == 0 ? e0 : (res.predicted_class_idx == 1 ? e1 : e2);
-  res.confidence = best_e / esum;
+  float exps[SF_NUM_CLASSES];
+  float esum = 1e-9f;
+  for (int c = 0; c < SF_NUM_CLASSES; ++c) {
+    exps[c] = expf(-(dists[c] - min_d) * 2.1f);
+    esum += exps[c];
+  }
+  res.confidence = exps[res.predicted_class_idx] / esum;
 
 #ifdef ARDUINO
   res.latency_us = micros() - t0;

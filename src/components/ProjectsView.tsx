@@ -224,7 +224,7 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${project.name}.signalflow.json`;
+    a.download = `${project.name}.anomasense.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

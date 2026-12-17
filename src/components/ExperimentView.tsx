@@ -441,6 +441,7 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
     setNodes((nds) => nds.filter((n) => n.id !== targetId));
     setEdges((eds) => eds.filter((e) => e.source !== targetId && e.target !== targetId));
     setSelectedNodeId(null);
+    setRightTab('preview');
   };
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -578,14 +579,34 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
       })
       .join(' ');
 
-  // FFT & Envelope chart mapping
+  // FFT & Envelope chart mapping (auto-scaled around actual amplitude so low-voltage signals like ECG never appear flat)
   const fftWidth = 300;
   const fftHeight = 142;
-  const nyquist = Math.max(50, project.sampleRateHz / 2);
+  const nyquist = useMemo(() => {
+    if (liveFrame && liveFrame.fftBins.length > 0) {
+      return Math.max(10, liveFrame.fftBins[liveFrame.fftBins.length - 1].freqHz);
+    }
+    return Math.max(25, project.sampleRateHz / 2);
+  }, [liveFrame, project.sampleRateHz]);
+
   const maxFftMag = useMemo(() => {
-    if (!liveFrame || liveFrame.fftBins.length === 0) return 6;
-    return Math.max(6, Math.ceil(Math.max(...liveFrame.fftBins.map((b) => b.magnitude), 1) * 1.15));
+    if (!liveFrame || liveFrame.fftBins.length === 0) return 1;
+    const peak = Math.max(...liveFrame.fftBins.map((b) => b.magnitude), 0);
+    if (peak <= 0) return 1;
+    const padded = peak * 1.18;
+    if (padded < 0.1) return Number(padded.toFixed(3));
+    if (padded < 1) return Number(padded.toFixed(2));
+    if (padded < 10) return Number(padded.toFixed(1));
+    return Math.ceil(padded);
   }, [liveFrame]);
+
+  const formatMagTick = (v: number) => {
+    if (v <= 1e-6) return '0';
+    if (v < 0.1) return v.toFixed(3);
+    if (v < 1) return v.toFixed(2);
+    if (v < 10) return v.toFixed(1);
+    return Math.round(v).toString();
+  };
 
   const fftPoints = (liveFrame?.fftBins ?? []).map((b) => {
     const x = (b.freqHz / nyquist) * fftWidth;
@@ -596,11 +617,21 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
   const fftArea =
     fftPoints.length > 0 ? `0,${fftHeight - 10} ${fftLine} ${fftWidth},${fftHeight - 10}` : '';
 
-  const envMax = liveFrame ? Math.max(2, ...liveFrame.envelopeSignal) : 2;
+  const envMax = useMemo(() => {
+    if (!liveFrame || liveFrame.envelopeSignal.length === 0) return 1;
+    const peak = Math.max(...liveFrame.envelopeSignal, 0);
+    if (peak <= 0) return 1;
+    const padded = peak * 1.15;
+    if (padded < 0.1) return Number(padded.toFixed(3));
+    if (padded < 1) return Number(padded.toFixed(2));
+    if (padded < 10) return Number(padded.toFixed(1));
+    return Math.ceil(padded);
+  }, [liveFrame]);
+
   const envLine = (liveFrame?.envelopeSignal ?? [])
     .map((v, i, arr) => {
       const x = (i / Math.max(1, arr.length - 1)) * fftWidth;
-      const y = fftHeight - 10 - (v / envMax) * (fftHeight - 18);
+      const y = fftHeight - 10 - (Math.min(envMax, v) / envMax) * (fftHeight - 18);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
@@ -1250,9 +1281,9 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
                     </div>
 
                     <div className="flex items-stretch gap-1">
-                      <div className="flex flex-col justify-between text-[10px] text-[#707070] py-1 pr-1 tabular-nums text-right w-6">
-                        <span>{chartTab === 'fft' ? maxFftMag : envMax.toFixed(1)}</span>
-                        <span>{chartTab === 'fft' ? (maxFftMag / 2).toFixed(0) : (envMax / 2).toFixed(1)}</span>
+                      <div className="flex flex-col justify-between text-[10px] text-[#707070] py-1 pr-1 tabular-nums text-right w-8">
+                        <span>{formatMagTick(chartTab === 'fft' ? maxFftMag : envMax)}</span>
+                        <span>{formatMagTick((chartTab === 'fft' ? maxFftMag : envMax) / 2)}</span>
                         <span>0</span>
                       </div>
                       <div className="flex-1 border border-[#EAEAEA] rounded-[4px] bg-white overflow-hidden">
@@ -1382,6 +1413,11 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
                         </strong>
                       </span>{' '}
                       | <span>Latency: {liveFrame.latencyMs} ms</span>
+                      {!project.trainedModel && (
+                        <p className="text-[10.5px] text-[#8A5300] bg-[#FFF4CE]/70 border border-[#F0DC9A] rounded px-2 py-1 mt-1.5">
+                          Uncalibrated baseline — click <strong>Train</strong> to fit weights from signal windows.
+                        </p>
+                      )}
                     </div>
                   </div>
                 </>

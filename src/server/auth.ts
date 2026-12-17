@@ -181,7 +181,8 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
     if (isMutation) {
       const origin = req.headers.origin;
       const host = (req.headers['x-forwarded-host'] || req.headers.host) as string | undefined;
-      const hasCustomHeader = req.headers['x-requested-with'] === 'SignalFlow-Studio';
+      const xrw = req.headers['x-requested-with'];
+      const hasCustomHeader = xrw === 'AnomaSense' || xrw === 'SignalFlow-Studio';
       const originMatches =
         origin &&
         host &&

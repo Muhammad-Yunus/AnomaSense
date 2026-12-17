@@ -108,6 +108,8 @@ export default function App() {
     () => projects.find((p) => p.id === activeProjectId) ?? projects[0] ?? null,
     [projects, activeProjectId]
   );
+  const projectsRef = useRef<ProjectItem[]>(projects);
+  projectsRef.current = projects;
 
   // Check existing HttpOnly cookie session on boot (zero localStorage)
   useEffect(() => {
@@ -224,6 +226,7 @@ export default function App() {
   useEffect(() => {
     if (!user || !activeProject) return;
     let cancelled = false;
+    let csvTookPrecedence = false;
 
     setIsRunning(false);
     setLiveFrame(null);
@@ -237,7 +240,7 @@ export default function App() {
       `/api/projects/${activeProject.id}/live-frame`
     )
       .then((res) => {
-        if (!cancelled && res.frame) {
+        if (!cancelled && !csvTookPrecedence && res.frame) {
           historyRef.current = res.frame.anomalyHistory;
           setLiveFrame(res.frame);
         }
@@ -270,6 +273,7 @@ export default function App() {
           if (cancelled) return;
           const parsed = parseCsvDataset(text);
           if (parsed.flatSamples.length >= 16) {
+            csvTookPrecedence = true;
             handleLoadCsvDataset(parsed, datasetFile, {
               targetProject: activeProject,
               quiet: true,
@@ -313,6 +317,44 @@ export default function App() {
     [csvDataset]
   );
 
+  const pendingGraphSaveRef = useRef<{
+    projectId: number;
+    nodes: SignalFlowNode[];
+    edges: SignalFlowEdge[];
+  } | null>(null);
+  const graphSaveTimerRef = useRef<number | null>(null);
+  const graphSaveInFlightRef = useRef<Promise<void> | null>(null);
+
+  const flushPendingGraphSave = useCallback(async (projectId: number) => {
+    if (graphSaveTimerRef.current) {
+      window.clearTimeout(graphSaveTimerRef.current);
+      graphSaveTimerRef.current = null;
+    }
+    const pending = pendingGraphSaveRef.current;
+    if (pending && pending.projectId === projectId) {
+      pendingGraphSaveRef.current = null;
+      const savePromise = apiFetch<{ project: ProjectItem }>(
+        `/api/projects/${projectId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            nodes: pending.nodes,
+            edges: pending.edges,
+          }),
+        }
+      )
+        .then(() => {})
+        .catch(() => {});
+      graphSaveInFlightRef.current = savePromise;
+      await savePromise;
+      if (graphSaveInFlightRef.current === savePromise) {
+        graphSaveInFlightRef.current = null;
+      }
+    } else if (graphSaveInFlightRef.current) {
+      await graphSaveInFlightRef.current;
+    }
+  }, []);
+
   // Execute one real server-side DSP + anomaly frame and persist telemetry to DB
   const runServerFrame = useCallback(
     async (opts?: {
@@ -322,6 +364,7 @@ export default function App() {
       ch3?: number[];
     }): Promise<boolean> => {
       if (!activeProject || !user) return false;
+      await flushPendingGraphSave(activeProject.id);
       frameCounterRef.current += 1;
       const csvNext = opts?.samples ? undefined : getNextSampleWindow(activeProject);
       const samples = opts?.samples ?? csvNext?.samples;
@@ -368,7 +411,14 @@ export default function App() {
         return false;
       }
     },
-    [activeProject, user, getNextSampleWindow, refreshActiveProjectTelemetry, handleAppendLog]
+    [
+      activeProject,
+      user,
+      flushPendingGraphSave,
+      getNextSampleWindow,
+      refreshActiveProjectTelemetry,
+      handleAppendLog,
+    ]
   );
 
   const handleToggleWebSerial = useCallback(async () => {
@@ -532,15 +582,52 @@ export default function App() {
 
   const handleUpdateProjectGraph = useCallback(
     (projectId: number, nodes: SignalFlowNode[], edges: SignalFlowEdge[]) => {
+      const prevProj = projectsRef.current.find((p) => p.id === projectId);
+      if (
+        !prevProj ||
+        (JSON.stringify(prevProj.nodes) === JSON.stringify(nodes) &&
+          JSON.stringify(prevProj.edges) === JSON.stringify(edges))
+      ) {
+        return;
+      }
+
+      const updatedProj: ProjectItem = { ...prevProj, nodes, edges };
       setProjects((prev) =>
         prev.map((p) => (p.id === projectId ? { ...p, nodes, edges } : p))
       );
+
+      pendingGraphSaveRef.current = { projectId, nodes, edges };
+      if (graphSaveTimerRef.current) window.clearTimeout(graphSaveTimerRef.current);
+      graphSaveTimerRef.current = window.setTimeout(() => {
+        void flushPendingGraphSave(projectId);
+      }, 600);
+
+      if (!isRunning) {
+        setLiveFrame((prevFrame) => {
+          if (!prevFrame || prevFrame.ch2.length < 16) return prevFrame;
+          return executePipelineGraph({
+            project: updatedProj,
+            rawSignal: prevFrame.ch2,
+            ch1: prevFrame.ch1,
+            ch2: prevFrame.ch2,
+            ch3: prevFrame.ch3,
+            frameNumber: prevFrame.frameNumber,
+            prevHistory: prevFrame.anomalyHistory.slice(0, -1),
+            thresholdOverride: user?.anomalyThreshold,
+          });
+        });
+      }
     },
-    []
+    [flushPendingGraphSave, isRunning, user?.anomalyThreshold]
   );
 
   const handleSaveCanvas = async () => {
     if (!activeProject) return;
+    if (graphSaveTimerRef.current) {
+      window.clearTimeout(graphSaveTimerRef.current);
+      graphSaveTimerRef.current = null;
+    }
+    pendingGraphSaveRef.current = null;
     const res = await apiFetch<{ project: ProjectItem }>(
       `/api/projects/${activeProject.id}`,
       {
@@ -569,6 +656,7 @@ export default function App() {
     if (!activeProject) return;
     setIsTraining(true);
     try {
+      await flushPendingGraphSave(activeProject.id);
       let customWindows: number[][] | undefined;
       let windowLabels: string[] | undefined;
 
@@ -667,6 +755,12 @@ export default function App() {
         domain: src.domain,
         sourceLabel: src.sourceLabel,
         modelArch: src.modelArch,
+        sampleRateHz: src.sampleRateHz,
+        windowSize: src.windowSize,
+        hopSize: src.hopSize,
+        fftBins: src.fftBins,
+        windowFn: src.windowFn,
+        classes: src.classes,
         nodes: src.nodes,
         edges: src.edges,
       }),
@@ -731,6 +825,11 @@ export default function App() {
     return res;
   };
 
+  const handleDeleteConnection = async (connId: number) => {
+    await apiFetch(`/api/connections/${connId}`, { method: 'DELETE' });
+    setConnections((prev) => prev.filter((c) => c.id !== connId));
+  };
+
   const handleChangeDeployment = async (
     patch: Partial<DeploymentConfig> & { rotateToken?: boolean }
   ): Promise<DeploymentConfig | null> => {
@@ -771,30 +870,15 @@ export default function App() {
       return json;
     }
 
-    const res = await apiFetch<{ frame: LiveSignalFrame }>(
-      `/api/projects/${activeProject.id}/run-frame`,
+    const json = await apiFetch<Record<string, unknown>>(
+      `/api/deployments/${activeProject.id}/test-predict`,
       {
         method: 'POST',
-        body: JSON.stringify({
-          frameNumber: ++frameCounterRef.current,
-          samples,
-          persistLog: true,
-        }),
+        body: JSON.stringify({ samples }),
       }
     );
-    setLiveFrame(res.frame);
     await refreshActiveProjectTelemetry(activeProject.id);
-    return {
-      timestamp: new Date().toISOString(),
-      project: activeProject.name,
-      anomaly_score: res.frame.anomalyScore,
-      is_anomaly: res.frame.isAnomaly,
-      class: res.frame.predictedClass,
-      confidence: Number((res.frame.confidence / 100).toFixed(3)),
-      features: res.frame.features,
-      executed_blocks: res.frame.executedBlocks,
-      latency_ms: res.frame.latencyMs,
-    };
+    return json;
   };
 
   const handleChangeThreshold = async (val: number) => {
@@ -1029,6 +1113,7 @@ export default function App() {
           searchQuery={sourceSearch}
           onUpdateConnection={handleUpdateConnection}
           onCreateConnection={handleCreateConnection}
+          onDeleteConnection={handleDeleteConnection}
           onProbeConnection={handleProbeConnection}
           onStreamCsvToCanvas={(dataset, filename) => {
             handleLoadCsvDataset(dataset, filename);
@@ -1059,7 +1144,7 @@ export default function App() {
           logs={telemetryLogs}
           streamPaused={telemetryPaused}
           onToggleStreamPaused={() => setTelemetryPaused((p) => !p)}
-          onRunSingleFrame={() => void refreshActiveProjectTelemetry(activeProject.id)}
+          onRunSingleFrame={() => void runServerFrame()}
           onClearLogs={handleClearLogs}
         />
       )}

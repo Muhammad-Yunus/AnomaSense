@@ -12,6 +12,7 @@ import {
   Plus,
   Radio,
   Search,
+  Trash2,
   Usb,
   X,
 } from 'lucide-react';
@@ -38,6 +39,7 @@ interface DataSourcesViewProps {
     username?: string;
     passwordInput?: string;
   }) => Promise<DataSourceConnection | null>;
+  onDeleteConnection: (connId: number) => Promise<void>;
   onProbeConnection: (
     connId: number
   ) => Promise<{ connection: DataSourceConnection | null; probeDetail: string }>;
@@ -53,6 +55,7 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
   searchQuery,
   onUpdateConnection,
   onCreateConnection,
+  onDeleteConnection,
   onProbeConnection,
   onStreamCsvToCanvas,
   newModalOpen,
@@ -219,6 +222,8 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
       passwordInput: passwordInput || undefined,
       topicOrRegister: draft.topicOrRegister,
       payloadParser: draft.payloadParser,
+      baudRate: draft.baudRate ?? undefined,
+      slaveId: draft.slaveId ?? undefined,
       endpointSummary: `${draft.brokerUrl} | ${draft.topicOrRegister}`,
     });
     if (updated) {
@@ -227,6 +232,15 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
       setSavedToast(`Encrypted & saved ${updated.name} to database`);
       setTimeout(() => setSavedToast(null), 2400);
     }
+  };
+
+  const handleDeleteCurrent = async () => {
+    if (!draft) return;
+    const removedId = draft.id;
+    await onDeleteConnection(removedId);
+    const remaining = connections.filter((c) => c.id !== removedId);
+    setSelectedId(remaining[0]?.id ?? 0);
+    if (remaining.length === 0) setDraft(null);
   };
 
   const protocolToCategory = (p: ConnectionProtocol): ConnectionCategory => {
@@ -578,6 +592,51 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
               </select>
             </div>
 
+            {(draft.protocolType === 'Web Serial (UART)' ||
+              draft.protocolType === 'Modbus RTU' ||
+              draft.protocolType === 'Modbus TCP') && (
+              <div className="grid grid-cols-2 gap-2.5">
+                {(draft.protocolType === 'Web Serial (UART)' ||
+                  draft.protocolType === 'Modbus RTU') && (
+                  <div>
+                    <label className="block text-[12px] font-semibold text-[#242424] mb-1">
+                      Baud Rate
+                    </label>
+                    <input
+                      type="number"
+                      value={draft.baudRate ?? 115200}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          baudRate: e.target.value ? Number(e.target.value) : null,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-[5px] border border-[#D1D1D1] font-mono text-[12px] bg-white focus:outline-none focus:border-[#0078D4]"
+                    />
+                  </div>
+                )}
+                {(draft.protocolType === 'Modbus TCP' ||
+                  draft.protocolType === 'Modbus RTU') && (
+                  <div>
+                    <label className="block text-[12px] font-semibold text-[#242424] mb-1">
+                      Slave / Unit ID
+                    </label>
+                    <input
+                      type="number"
+                      value={draft.slaveId ?? 1}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          slaveId: e.target.value ? Number(e.target.value) : null,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-[5px] border border-[#D1D1D1] font-mono text-[12px] bg-white focus:outline-none focus:border-[#0078D4]"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             {csvPreview && draft.category === 'File / Dataset' && (
               <div className="rounded-[6px] bg-[#EBF3FC] border border-[#B8D7F4] p-3 space-y-2">
                 <p className="text-[12px] font-semibold text-[#0078D4]">
@@ -621,21 +680,36 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
               <p className="text-[12px] text-[#0078D4] font-medium">{savedToast}</p>
             )}
 
-            <div className="pt-2 flex items-center justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => handleTestConnection(draft)}
-                disabled={testingId === draft.id}
-                className="px-3.5 py-1.5 rounded-[6px] border border-[#D1D1D1] bg-white hover:bg-[#F5F5F5] text-[13px] font-medium text-[#242424] cursor-pointer whitespace-nowrap"
-              >
-                {testingId === draft.id ? 'Testing...' : 'Test Connection'}
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-[6px] bg-[#0078D4] hover:bg-[#106EBE] text-white text-[13px] font-medium cursor-pointer whitespace-nowrap"
-              >
-                Save Credentials
-              </button>
+            <div className="pt-2 flex items-center justify-between gap-2">
+              {connections.length > 1 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteCurrent()}
+                  title="Delete connection"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-[6px] border border-[#F1B8BE] bg-[#FDE7E9] hover:bg-[#FAD2D6] text-[12px] font-medium text-[#C50F1F] cursor-pointer whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleTestConnection(draft)}
+                  disabled={testingId === draft.id}
+                  className="px-3.5 py-1.5 rounded-[6px] border border-[#D1D1D1] bg-white hover:bg-[#F5F5F5] text-[13px] font-medium text-[#242424] cursor-pointer whitespace-nowrap"
+                >
+                  {testingId === draft.id ? 'Testing...' : 'Test Connection'}
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 rounded-[6px] bg-[#0078D4] hover:bg-[#106EBE] text-white text-[13px] font-medium cursor-pointer whitespace-nowrap"
+                >
+                  Save Credentials
+                </button>
+              </div>
             </div>
           </form>
         </aside>

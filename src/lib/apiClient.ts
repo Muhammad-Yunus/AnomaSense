@@ -13,7 +13,7 @@ export async function apiFetch<T = unknown>(
   init: RequestInit = {}
 ): Promise<T> {
   const headers = new Headers(init.headers);
-  headers.set('X-Requested-With', 'SignalFlow-Studio');
+  headers.set('X-Requested-With', 'AnomaSense');
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }

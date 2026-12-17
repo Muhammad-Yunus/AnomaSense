@@ -805,6 +805,8 @@ export async function updateUserConnection(
     if (patch.latencyMs !== undefined) values['latencyMs'] = patch.latencyMs;
     if (patch.msgRate !== undefined) values['msgRate'] = patch.msgRate;
     if (patch.verified !== undefined) values['verified'] = patch.verified;
+    if (patch.baudRate !== undefined) values['baudRate'] = patch.baudRate;
+    if (patch.slaveId !== undefined) values['slaveId'] = patch.slaveId;
 
     if (getDbDialect() === 'postgresql') {
       const rows = await getPgDb()
@@ -823,6 +825,26 @@ export async function updateUserConnection(
   } catch (err) {
     console.error('updateUserConnection error:', err);
     throw new Error('Failed to update connection', { cause: err });
+  }
+}
+
+export async function deleteUserConnection(userId: number, connId: number): Promise<boolean> {
+  try {
+    if (getDbDialect() === 'postgresql') {
+      const deleted = await getPgDb()
+        .delete(dataSources)
+        .where(and(eq(dataSources.id, connId), eq(dataSources.userId, userId)))
+        .returning({ id: dataSources.id });
+      return deleted.length > 0;
+    }
+    const deleted = await getSqliteDb()
+      .delete(dataSourcesSqlite)
+      .where(and(eq(dataSourcesSqlite.id, connId), eq(dataSourcesSqlite.userId, userId)))
+      .returning({ id: dataSourcesSqlite.id });
+    return deleted.length > 0;
+  } catch (err) {
+    console.error('deleteUserConnection error:', err);
+    throw new Error('Failed to delete connection', { cause: err });
   }
 }
 

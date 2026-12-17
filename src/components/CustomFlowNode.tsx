@@ -106,6 +106,14 @@ export const CustomFlowNode: React.FC<NodeProps<SignalFlowNode>> = ({
       );
     }
 
+    if (cat !== 'SOURCES' && !blockOut) {
+      return (
+        <div className="rounded-[5px] bg-[#FFF9EB] border border-[#F0DC9A] px-2 py-2 text-[10px] font-mono text-[#8A5300] text-center">
+          Not wired to signal path
+        </div>
+      );
+    }
+
     if (cat === 'SOURCES') {
       const samples = frame.ch2;
       const w = 148;
@@ -233,7 +241,7 @@ export const CustomFlowNode: React.FC<NodeProps<SignalFlowNode>> = ({
 
     if (cat === 'FREQUENCY & SPECTRAL') {
       const bins = frame.fftBins.slice(0, 28);
-      const maxMag = Math.max(1, ...bins.map((b) => b.magnitude));
+      const maxMag = Math.max(0.01, ...bins.map((b) => b.magnitude));
       return (
         <div className="rounded-[5px] bg-[#F7FAFD] border border-[#E5ECF4] px-2 py-1.5 space-y-1">
           <svg viewBox="0 0 168 34" className="w-full h-[34px] block">
@@ -269,7 +277,7 @@ export const CustomFlowNode: React.FC<NodeProps<SignalFlowNode>> = ({
         const d1 = frame.features.waveletD1Energy;
         const d2 = frame.features.waveletD2Energy;
         const a2 = frame.features.waveletA2Energy;
-        const maxE = Math.max(1, d1, d2, a2);
+        const maxE = Math.max(0.01, d1, d2, a2);
         return (
           <div className="rounded-[5px] bg-[#F7FAFD] border border-[#E5ECF4] px-2 py-1.5 space-y-1 text-[10px] font-mono tabular-nums">
             {[
@@ -298,7 +306,7 @@ export const CustomFlowNode: React.FC<NodeProps<SignalFlowNode>> = ({
           : frame.envelopeSignal;
       const w = 152;
       const h = 34;
-      const maxVal = Math.max(1, ...series);
+      const maxVal = Math.max(0.01, ...series);
       const pts = series
         .filter((_, i) => i % 2 === 0 || series.length <= 64)
         .map((v, i, arr) => {

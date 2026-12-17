@@ -701,17 +701,42 @@ export function extractSignalFeatures(
 // ---------- Topological Graph Execution ----------
 
 function topologicalOrder(nodes: SignalFlowNode[], edges: SignalFlowEdge[]): SignalFlowNode[] {
+  const byId = new Map<string, SignalFlowNode>();
+  for (const n of nodes) byId.set(n.id, n);
+
+  const sourceIds = nodes.filter((n) => n.data.category === 'SOURCES').map((n) => n.id);
+  const validEdges = edges.filter((e) => byId.has(e.source) && byId.has(e.target));
+
+  let activeNodes = nodes;
+  if (validEdges.length > 0 && sourceIds.length > 0) {
+    const outAdj = new Map<string, string[]>();
+    for (const n of nodes) outAdj.set(n.id, []);
+    for (const e of validEdges) outAdj.get(e.source)!.push(e.target);
+
+    const reachable = new Set<string>(sourceIds);
+    const bfs = [...sourceIds];
+    while (bfs.length > 0) {
+      const cur = bfs.shift()!;
+      for (const nxt of outAdj.get(cur) ?? []) {
+        if (!reachable.has(nxt)) {
+          reachable.add(nxt);
+          bfs.push(nxt);
+        }
+      }
+    }
+    activeNodes = nodes.filter((n) => reachable.has(n.id));
+  }
+
+  const activeSet = new Set(activeNodes.map((n) => n.id));
   const inDegree = new Map<string, number>();
   const adj = new Map<string, string[]>();
-  const byId = new Map<string, SignalFlowNode>();
 
-  for (const n of nodes) {
-    byId.set(n.id, n);
+  for (const n of activeNodes) {
     inDegree.set(n.id, 0);
     adj.set(n.id, []);
   }
-  for (const e of edges) {
-    if (byId.has(e.source) && byId.has(e.target)) {
+  for (const e of validEdges) {
+    if (activeSet.has(e.source) && activeSet.has(e.target)) {
       adj.get(e.source)!.push(e.target);
       inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
     }
@@ -734,7 +759,7 @@ function topologicalOrder(nodes: SignalFlowNode[], edges: SignalFlowEdge[]): Sig
     }
   }
 
-  for (const n of nodes) {
+  for (const n of activeNodes) {
     if (!ordered.some((o) => o.id === n.id)) ordered.push(n);
   }
   return ordered;
@@ -1304,6 +1329,13 @@ export function executePipelineGraph(params: {
         peak: procPeak,
         state: isAnomaly ? 'ANOMALY' : 'NORMAL',
       };
+    } else if (node.data.category === 'ML CLASSIFIERS') {
+      blockOutputs[node.id] = {
+        primary: classScores[bestIdx].pct,
+        label: classScores[bestIdx].label,
+      };
+    } else {
+      blockOutputs[node.id] = { active: 1 };
     }
   }
 

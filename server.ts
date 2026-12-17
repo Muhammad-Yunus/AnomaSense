@@ -2,6 +2,7 @@ import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import express from 'express';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
@@ -11,6 +12,7 @@ import {
   createUserConnection,
   createUserProject,
   createUserWithSeedData,
+  deleteUserConnection,
   deleteUserProject,
   findUserByEmail,
   findUserById,
@@ -60,6 +62,11 @@ dotenv.config();
 
 const PORT = Number(process.env['PORT'] ?? 3000);
 const IS_PROD = process.env['NODE_ENV'] === 'production';
+
+function parsePositiveId(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
 
 function isPrivateOrLoopbackIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -378,8 +385,8 @@ async function startServer() {
 
   app.patch('/api/projects/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['id']);
-      if (!Number.isInteger(projectId) || projectId <= 0) {
+      const projectId = parsePositiveId(req.params['id']);
+      if (!projectId) {
         res.status(400).json({ error: 'Invalid project ID' });
         return;
       }
@@ -388,10 +395,21 @@ async function startServer() {
       if (Array.isArray(req.body?.nodes)) patch['nodes'] = req.body.nodes;
       if (Array.isArray(req.body?.edges)) patch['edges'] = req.body.edges;
       if (typeof req.body?.status === 'string') patch['status'] = req.body.status as ProjectStatus;
-      if (typeof req.body?.windowSize === 'number') patch['windowSize'] = req.body.windowSize;
-      if (typeof req.body?.hopSize === 'number') patch['hopSize'] = req.body.hopSize;
-      if (typeof req.body?.fftBins === 'number') patch['fftBins'] = req.body.fftBins;
-      if (typeof req.body?.windowFn === 'string') patch['windowFn'] = req.body.windowFn as WindowFunction;
+      if (typeof req.body?.windowSize === 'number' && Number.isFinite(req.body.windowSize)) {
+        patch['windowSize'] = Math.max(16, Math.min(4096, Math.round(req.body.windowSize)));
+      }
+      if (typeof req.body?.hopSize === 'number' && Number.isFinite(req.body.hopSize)) {
+        patch['hopSize'] = Math.max(8, Math.min(4096, Math.round(req.body.hopSize)));
+      }
+      if (typeof req.body?.fftBins === 'number' && Number.isFinite(req.body.fftBins)) {
+        patch['fftBins'] = Math.max(16, Math.min(2048, Math.round(req.body.fftBins)));
+      }
+      if (
+        typeof req.body?.windowFn === 'string' &&
+        ['Hanning', 'Hamming', 'Blackman', 'Rectangular'].includes(req.body.windowFn)
+      ) {
+        patch['windowFn'] = req.body.windowFn as WindowFunction;
+      }
 
       const updated = await updateUserProject(req.authUser!.uid, projectId, patch);
       if (!updated) {
@@ -407,8 +425,8 @@ async function startServer() {
 
   app.delete('/api/projects/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['id']);
-      if (!Number.isInteger(projectId) || projectId <= 0) {
+      const projectId = parsePositiveId(req.params['id']);
+      if (!projectId) {
         res.status(400).json({ error: 'Invalid project ID' });
         return;
       }
@@ -427,7 +445,11 @@ async function startServer() {
   // Real server-side pipeline calibration & training
   app.post('/api/projects/:id/train', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['id']);
+      const projectId = parsePositiveId(req.params['id']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const project = await getUserProjectById(req.authUser!.uid, projectId);
       if (!project) {
         res.status(404).json({ error: 'Project not found' });
@@ -441,6 +463,7 @@ async function startServer() {
         ? (req.body.windowLabels as unknown[]).map((v) => String(v ?? '').trim())
         : undefined;
 
+      const t0 = performance.now();
       let result: ReturnType<typeof trainPipelineModel>;
       try {
         result = trainPipelineModel(project, customWindows, windowLabels);
@@ -454,6 +477,7 @@ async function startServer() {
         });
         return;
       }
+      const trainLatencyMs = Math.max(0.2, Number((performance.now() - t0).toFixed(2)));
 
       const { trainedModel, accuracyPct } = result;
       const updated = await updateUserProject(req.authUser!.uid, projectId, {
@@ -473,14 +497,14 @@ async function startServer() {
         projectId,
         level: 'INFO',
         source: 'Trainer',
-        message: `Calibrated ${project.modelArch} on ${trainedModel.sampleWindowsCount} windows | CV Accuracy: ${accuracyPct}% | Baseline RMS: ${trainedModel.baselineRms}`,
+        message: `Calibrated ${project.modelArch} on ${trainedModel.sampleWindowsCount} windows | CV Accuracy: ${accuracyPct}% | Baseline RMS: ${trainedModel.baselineRms} | Time: ${trainLatencyMs} ms`,
         isAnomaly: false,
-        anomalyScore: 0.12,
+        anomalyScore: null,
         predictedClass: normalClass,
         confidence: accuracyPct,
         rms: trainedModel.baselineRms,
         kurtosis: trainedModel.baselineKurtosis,
-        latencyMs: 3.1,
+        latencyMs: trainLatencyMs,
       });
 
       res.json({ project: updated, log });
@@ -493,7 +517,11 @@ async function startServer() {
   // Poll latest real ingested frame (from external HTTP /api/v1/predict/:slug or hardware push)
   app.get('/api/projects/:id/live-frame', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['id']);
+      const projectId = parsePositiveId(req.params['id']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const project = await getUserProjectById(req.authUser!.uid, projectId);
       if (!project) {
         res.status(404).json({ error: 'Project not found' });
@@ -509,7 +537,11 @@ async function startServer() {
   // Real server-side pipeline frame execution & telemetry persistence (ZERO dummy fallback)
   app.post('/api/projects/:id/run-frame', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['id']);
+      const projectId = parsePositiveId(req.params['id']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const project = await getUserProjectById(req.authUser!.uid, projectId);
       if (!project) {
         res.status(404).json({ error: 'Project not found' });
@@ -729,17 +761,17 @@ async function startServer() {
         name,
         protocolType,
         category,
-        status: 'Connected',
+        status: 'Offline',
         endpointSummary: `${brokerUrl} | ${topicOrRegister || 'Default'}`,
-        chips: [protocolType.split(' ')[0], 'Configured', 'Live'],
+        chips: [protocolType.split(' ')[0], 'Unverified'],
         brokerUrl,
-        clientId: String(req.body?.clientId ?? `sf_${Date.now().toString(36)}`),
+        clientId: String(req.body?.clientId ?? `as_${Date.now().toString(36)}`),
         username: String(req.body?.username ?? ''),
         password: String(req.body?.passwordInput ?? ''),
         topicOrRegister: topicOrRegister || 'Default',
         payloadParser: String(req.body?.payloadParser ?? 'JSON Path: $.accel[0:2]'),
         latencyMs: 0,
-        msgRate: Number(req.body?.msgRate ?? 100),
+        msgRate: 0,
         verified: false,
       });
       res.status(201).json({ connection: created });
@@ -751,12 +783,29 @@ async function startServer() {
 
   app.patch('/api/connections/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const connId = Number(req.params['id']);
-      if (!Number.isInteger(connId) || connId <= 0) {
+      const connId = parsePositiveId(req.params['id']);
+      if (!connId) {
         res.status(400).json({ error: 'Invalid connection ID' });
         return;
       }
-      const updated = await updateUserConnection(req.authUser!.uid, connId, req.body ?? {});
+      const b = req.body ?? {};
+      const safePatch: Record<string, unknown> = {};
+      if (typeof b.name === 'string') safePatch['name'] = b.name.trim().slice(0, 80);
+      if (typeof b.protocolType === 'string') safePatch['protocolType'] = b.protocolType;
+      if (typeof b.category === 'string') safePatch['category'] = b.category;
+      if (typeof b.brokerUrl === 'string') safePatch['brokerUrl'] = b.brokerUrl.trim().slice(0, 240);
+      if (typeof b.clientId === 'string') safePatch['clientId'] = b.clientId.trim().slice(0, 80);
+      if (typeof b.username === 'string') safePatch['username'] = b.username.trim().slice(0, 80);
+      if (typeof b.passwordInput === 'string' && b.passwordInput.trim()) {
+        safePatch['passwordInput'] = b.passwordInput;
+      }
+      if (typeof b.topicOrRegister === 'string') safePatch['topicOrRegister'] = b.topicOrRegister.trim().slice(0, 120);
+      if (typeof b.payloadParser === 'string') safePatch['payloadParser'] = b.payloadParser.trim().slice(0, 120);
+      if (typeof b.endpointSummary === 'string') safePatch['endpointSummary'] = b.endpointSummary.trim().slice(0, 260);
+      if (typeof b.baudRate === 'number' && Number.isFinite(b.baudRate)) safePatch['baudRate'] = Math.round(b.baudRate);
+      if (typeof b.slaveId === 'number' && Number.isFinite(b.slaveId)) safePatch['slaveId'] = Math.round(b.slaveId);
+
+      const updated = await updateUserConnection(req.authUser!.uid, connId, safePatch);
       if (!updated) {
         res.status(404).json({ error: 'Connection not found' });
         return;
@@ -768,9 +817,32 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/connections/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const connId = parsePositiveId(req.params['id']);
+      if (!connId) {
+        res.status(400).json({ error: 'Invalid connection ID' });
+        return;
+      }
+      const deleted = await deleteUserConnection(req.authUser!.uid, connId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Connection not found' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Delete connection error:', error);
+      res.status(500).json({ error: 'Failed to delete connection' });
+    }
+  });
+
   app.post('/api/connections/:id/probe', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const connId = Number(req.params['id']);
+      const connId = parsePositiveId(req.params['id']);
+      if (!connId) {
+        res.status(400).json({ error: 'Invalid connection ID' });
+        return;
+      }
       const conn = await getUserConnectionById(req.authUser!.uid, connId);
       if (!conn) {
         res.status(404).json({ error: 'Connection not found' });
@@ -846,12 +918,28 @@ async function startServer() {
             probeDetail = `DNS resolution failed for ${host}`;
           }
         }
+      } else if (conn.protocolType === 'File / Dataset (CSV)') {
+        const rawPath = conn.brokerUrl.trim();
+        if (rawPath.startsWith('/assets/')) {
+          const publicDir = path.resolve(process.cwd(), 'public');
+          const resolved = path.resolve(publicDir, rawPath.replace(/^\/+/, ''));
+          if (resolved.startsWith(publicDir + path.sep) && fs.existsSync(resolved)) {
+            verified = true;
+            probeDetail = `Dataset file verified at ${rawPath}`;
+          } else {
+            verified = false;
+            probeDetail = `Dataset file not found at ${rawPath}`;
+          }
+        } else {
+          verified = false;
+          probeDetail = 'No workspace dataset path configured — use Load CSV to upload a local file.';
+        }
       } else {
-        // Web Serial (UART) / Modbus RTU / File Dataset: browser/edge-local interface validation
+        // Web Serial (UART) / Modbus RTU require browser/local hardware port selection
         const hasConfig = Boolean(conn.brokerUrl.trim() && conn.topicOrRegister.trim());
         verified = hasConfig;
         probeDetail = hasConfig
-          ? `${conn.protocolType} local interface parameters validated`
+          ? `${conn.protocolType} interface parameters validated (attach physical port via Web Serial on Canvas)`
           : 'Missing port/device path or parser configuration';
       }
 
@@ -860,7 +948,9 @@ async function startServer() {
         ? 'Offline'
         : conn.category === 'HTTP Webhook'
         ? 'Listening'
-        : conn.category === 'File / Dataset'
+        : conn.category === 'File / Dataset' ||
+          conn.category === 'Web Serial' ||
+          conn.protocolType === 'Modbus RTU'
         ? 'Ready'
         : 'Connected';
 
@@ -882,7 +972,11 @@ async function startServer() {
 
   app.get('/api/deployments/:projectId', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['projectId']);
+      const projectId = parsePositiveId(req.params['projectId']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const deployment = await getDeploymentForProject(req.authUser!.uid, projectId);
       if (!deployment) {
         res.status(404).json({ error: 'Deployment configuration not found' });
@@ -897,7 +991,11 @@ async function startServer() {
 
   app.patch('/api/deployments/:projectId', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['projectId']);
+      const projectId = parsePositiveId(req.params['projectId']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const deployment = await updateDeploymentForProject(
         req.authUser!.uid,
         projectId,
@@ -914,11 +1012,88 @@ async function startServer() {
     }
   });
 
+  app.post('/api/deployments/:projectId/test-predict', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const projectId = parsePositiveId(req.params['projectId']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
+      const project = await getUserProjectById(req.authUser!.uid, projectId);
+      const deployment = await getDeploymentForProject(req.authUser!.uid, projectId);
+      if (!project || !deployment) {
+        res.status(404).json({ error: 'Project or deployment configuration not found' });
+        return;
+      }
+      if (!deployment.apiRunning) {
+        res.status(503).json({
+          error: 'Deployed API service is currently paused. Click Start API Service to enable inference.',
+        });
+        return;
+      }
+      const rawSamples = req.body?.samples;
+      if (
+        !Array.isArray(rawSamples) ||
+        rawSamples.length < 16 ||
+        !rawSamples.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))
+      ) {
+        res.status(400).json({
+          error: 'Body must contain a numeric "samples" array with at least 16 points.',
+        });
+        return;
+      }
+
+      const frame = executePipelineGraph({
+        project,
+        rawSignal: rawSamples.slice(0, 1024),
+        frameNumber: Math.floor(Date.now() / 1000),
+        prevHistory: liveFrameStore.get(project.id)?.anomalyHistory ?? [],
+      });
+
+      liveFrameStore.set(project.id, frame);
+      const sourceTag = deployment.apiMode === 'mqtt' ? 'MQTT Worker' : 'HTTP API';
+      await insertTelemetryLog({
+        userId: req.authUser!.uid,
+        projectId: project.id,
+        level: frame.isAnomaly ? 'WARN' : 'INFO',
+        source: sourceTag,
+        message: `${deployment.apiMode === 'mqtt' ? `PUB ${deployment.outputTopic}` : `POST ${project.endpointUrl}`} (${rawSamples.length} samples) -> score=${frame.anomalyScore}, class=${frame.predictedClass} (${frame.confidence}%)`,
+        isAnomaly: frame.isAnomaly,
+        anomalyScore: frame.anomalyScore,
+        predictedClass: frame.predictedClass,
+        confidence: frame.confidence,
+        rms: frame.rms,
+        kurtosis: frame.kurtosis,
+        latencyMs: frame.latencyMs,
+      });
+
+      res.json({
+        timestamp: new Date().toISOString(),
+        project: project.name,
+        mode: deployment.apiMode,
+        anomaly_score: frame.anomalyScore,
+        is_anomaly: frame.isAnomaly,
+        class: frame.predictedClass,
+        confidence: Number((frame.confidence / 100).toFixed(3)),
+        features: frame.features,
+        executed_blocks: frame.executedBlocks,
+        latency_ms: frame.latencyMs,
+      });
+    } catch (error) {
+      console.error('Deployment test-predict error:', error);
+      res.status(500).json({ error: 'Inference execution error' });
+    }
+  });
+
   // ---------- Telemetry Routes ----------
 
   app.get('/api/telemetry/:projectId', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['projectId']);
+      const projectId = parsePositiveId(req.params['projectId']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const data = await getTelemetryForProject(req.authUser!.uid, projectId);
       res.json(data);
     } catch (error) {
@@ -929,7 +1104,11 @@ async function startServer() {
 
   app.post('/api/telemetry/:projectId', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['projectId']);
+      const projectId = parsePositiveId(req.params['projectId']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       const project = await getUserProjectById(req.authUser!.uid, projectId);
       if (!project) {
         res.status(404).json({ error: 'Project not found' });
@@ -952,7 +1131,11 @@ async function startServer() {
 
   app.delete('/api/telemetry/:projectId', requireAuth, async (req: AuthRequest, res) => {
     try {
-      const projectId = Number(req.params['projectId']);
+      const projectId = parsePositiveId(req.params['projectId']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
       await clearTelemetryForProject(req.authUser!.uid, projectId);
       res.json({ ok: true });
     } catch (error) {

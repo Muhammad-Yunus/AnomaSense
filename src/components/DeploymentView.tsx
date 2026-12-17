@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   Settings,
   X,
 } from 'lucide-react';
+import { isWebSerialSupported } from '../lib/webSerialClient';
 import type {
   DeploymentConfig,
   LiveSignalFrame,
@@ -58,6 +59,35 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
   const [flashModalOpen, setFlashModalOpen] = useState(false);
   const [flashProgress, setFlashProgress] = useState(0);
   const [flashStatus, setFlashStatus] = useState('');
+
+  const serialSupported = useMemo(() => isWebSerialSupported(), []);
+  const [mqttBrokerDraft, setMqttBrokerDraft] = useState(config.mqttBroker);
+  const [inputTopicDraft, setInputTopicDraft] = useState(config.inputTopic);
+  const [outputTopicDraft, setOutputTopicDraft] = useState(config.outputTopic);
+  const [mqttSavedToast, setMqttSavedToast] = useState(false);
+
+  useEffect(() => {
+    setMqttBrokerDraft(config.mqttBroker);
+    setInputTopicDraft(config.inputTopic);
+    setOutputTopicDraft(config.outputTopic);
+  }, [config.projectId, config.mqttBroker, config.inputTopic, config.outputTopic]);
+
+  const commitMqttDraft = async () => {
+    if (
+      mqttBrokerDraft === config.mqttBroker &&
+      inputTopicDraft === config.inputTopic &&
+      outputTopicDraft === config.outputTopic
+    ) {
+      return;
+    }
+    await onChangeConfig({
+      mqttBroker: mqttBrokerDraft.trim() || config.mqttBroker,
+      inputTopic: inputTopicDraft.trim() || config.inputTopic,
+      outputTopic: outputTopicDraft.trim() || config.outputTopic,
+    });
+    setMqttSavedToast(true);
+    setTimeout(() => setMqttSavedToast(false), 1600);
+  };
 
   const originUrl =
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
@@ -275,100 +305,130 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
             </button>
           </div>
 
-          {/* Endpoint URL */}
-          <div>
-            <label className="block text-[12px] font-semibold text-[#242424] mb-1">
-              Endpoint URL (POST)
-            </label>
-            <div className="relative flex items-center">
-              <input
-                type="text"
-                readOnly
-                value={fullEndpointUrl}
-                className="w-full pl-3 pr-9 py-1.5 rounded-[5px] border border-[#D1D1D1] bg-[#FAFAFA] font-mono text-[12px] text-[#242424]"
-              />
-              <button
-                type="button"
-                onClick={() => handleCopy('url', fullEndpointUrl)}
-                title="Copy Endpoint URL"
-                className="absolute right-2 p-1 text-[#616161] hover:text-[#0078D4] cursor-pointer"
-              >
-                {copiedField === 'url' ? (
-                  <Check className="w-3.5 h-3.5 text-[#107C10]" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
+          {config.apiMode === 'http' ? (
+            <>
+              {/* Endpoint URL */}
+              <div>
+                <label className="block text-[12px] font-semibold text-[#242424] mb-1">
+                  Endpoint URL (POST)
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    type="text"
+                    readOnly
+                    value={fullEndpointUrl}
+                    className="w-full pl-3 pr-9 py-1.5 rounded-[5px] border border-[#D1D1D1] bg-[#FAFAFA] font-mono text-[12px] text-[#242424]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('url', fullEndpointUrl)}
+                    title="Copy Endpoint URL"
+                    className="absolute right-2 p-1 text-[#616161] hover:text-[#0078D4] cursor-pointer"
+                  >
+                    {copiedField === 'url' ? (
+                      <Check className="w-3.5 h-3.5 text-[#107C10]" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
 
-          {/* API Authentication Token (Hashed on Server, Rotatable Once) */}
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="block text-[12px] font-semibold text-[#242424]">
-                API Authentication Token (SHA-256 Hashed)
-              </label>
-              <button
-                type="button"
-                onClick={handleRotateToken}
-                disabled={rotatingToken}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0078D4] hover:underline cursor-pointer"
-              >
-                <RefreshCw className={`w-3 h-3 ${rotatingToken ? 'animate-spin' : ''}`} />
-                {rotatingToken ? 'Rotating...' : 'Rotate API Token'}
-              </button>
+              {/* API Authentication Token (Hashed on Server, Rotatable Once) */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[12px] font-semibold text-[#242424]">
+                    API Authentication Token (SHA-256 Hashed)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleRotateToken}
+                    disabled={rotatingToken}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0078D4] hover:underline cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${rotatingToken ? 'animate-spin' : ''}`} />
+                    {rotatingToken ? 'Rotating...' : 'Rotate API Token'}
+                  </button>
+                </div>
+                <div className="relative flex items-center">
+                  <input
+                    type="text"
+                    readOnly
+                    value={
+                      config.plaintextToken
+                        ? config.plaintextToken
+                        : `${config.apiTokenPrefix}••••••••••••••••••••••••`
+                    }
+                    className="w-full pl-3 pr-10 py-1.5 rounded-[5px] border border-[#D1D1D1] bg-[#FAFAFA] font-mono text-[12px] text-[#242424]"
+                  />
+                  {config.plaintextToken && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('token', config.plaintextToken!)}
+                      title="Copy New API Token"
+                      className="absolute right-2 p-1 text-[#616161] hover:text-[#0078D4] cursor-pointer"
+                    >
+                      {copiedField === 'token' ? (
+                        <Check className="w-3.5 h-3.5 text-[#107C10]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
+                </div>
+                {config.plaintextToken ? (
+                  <p className="text-[11px] text-[#107C10] mt-1 font-medium">
+                    New token issued — copy it now. Only its SHA-256 hash is stored in the database.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[#707070] mt-1 flex items-center gap-1">
+                    <KeyRound className="w-3 h-3" />
+                    Click &quot;Rotate API Token&quot; to issue a fresh Bearer token for external cURL calls.
+                  </p>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="rounded-[6px] bg-[#F7FAFD] border border-[#D5E4F3] p-3 space-y-1.5 text-[12px]">
+              <p className="font-semibold text-[#0078D4]">
+                MQTT Worker Pipeline Binding
+              </p>
+              <p className="text-[#424242] font-mono text-[11.5px]">
+                SUB {inputTopicDraft} &rarr; DSP ({project.nodes.length} nodes) &rarr; PUB {outputTopicDraft}
+              </p>
+              <p className="text-[11px] text-[#616161] leading-relaxed">
+                External devices publish JSON sample windows to <code className="font-mono">{mqttBrokerDraft}</code> or relay via HTTP bridge <code className="font-mono">{endpointPath}</code>. Test inference below executes the worker payload directly against the server pipeline.
+              </p>
             </div>
-            <div className="relative flex items-center">
-              <input
-                type="text"
-                readOnly
-                value={
-                  config.plaintextToken
-                    ? config.plaintextToken
-                    : `${config.apiTokenPrefix}••••••••••••••••••••••••`
-                }
-                className="w-full pl-3 pr-10 py-1.5 rounded-[5px] border border-[#D1D1D1] bg-[#FAFAFA] font-mono text-[12px] text-[#242424]"
-              />
-              {config.plaintextToken && (
+          )}
+
+          {/* MQTT Broker Topic Routing */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <p className="text-[12px] font-semibold text-[#242424]">
+                MQTT Broker Topic Routing
+              </p>
+              {mqttSavedToast ? (
+                <span className="text-[11px] text-[#107C10] font-medium">Saved routing</span>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => handleCopy('token', config.plaintextToken!)}
-                  title="Copy New API Token"
-                  className="absolute right-2 p-1 text-[#616161] hover:text-[#0078D4] cursor-pointer"
+                  onClick={() => void commitMqttDraft()}
+                  className="text-[11px] font-medium text-[#0078D4] hover:underline cursor-pointer"
                 >
-                  {copiedField === 'token' ? (
-                    <Check className="w-3.5 h-3.5 text-[#107C10]" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
+                  Save Routing
                 </button>
               )}
             </div>
-            {config.plaintextToken ? (
-              <p className="text-[11px] text-[#107C10] mt-1 font-medium">
-                New token issued — copy it now. Only its SHA-256 hash is stored in the database.
-              </p>
-            ) : (
-              <p className="text-[11px] text-[#707070] mt-1 flex items-center gap-1">
-                <KeyRound className="w-3 h-3" />
-                Click &quot;Rotate API Token&quot; to issue a fresh Bearer token for external cURL calls.
-              </p>
-            )}
-          </div>
-
-          {/* MQTT Broker Mirror */}
-          <div className="space-y-2.5">
-            <p className="text-[12px] font-semibold text-[#242424]">
-              MQTT Broker Topic Routing
-            </p>
             <div className="flex items-center gap-2.5">
               <label className="text-[12px] text-[#424242] w-12 shrink-0">
                 Broker:
               </label>
               <input
                 type="text"
-                value={config.mqttBroker}
-                onChange={(e) => onChangeConfig({ mqttBroker: e.target.value })}
+                value={mqttBrokerDraft}
+                onChange={(e) => setMqttBrokerDraft(e.target.value)}
+                onBlur={() => void commitMqttDraft()}
                 className="flex-1 px-3 py-1.5 rounded-[5px] border border-[#D1D1D1] font-mono text-[12px] bg-white focus:outline-none focus:border-[#0078D4]"
               />
             </div>
@@ -379,8 +439,9 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
                 </label>
                 <input
                   type="text"
-                  value={config.inputTopic}
-                  onChange={(e) => onChangeConfig({ inputTopic: e.target.value })}
+                  value={inputTopicDraft}
+                  onChange={(e) => setInputTopicDraft(e.target.value)}
+                  onBlur={() => void commitMqttDraft()}
                   className="flex-1 min-w-0 px-2.5 py-1.5 rounded-[5px] border border-[#D1D1D1] font-mono text-[12px] bg-white focus:outline-none focus:border-[#0078D4]"
                 />
               </div>
@@ -390,8 +451,9 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
                 </label>
                 <input
                   type="text"
-                  value={config.outputTopic}
-                  onChange={(e) => onChangeConfig({ outputTopic: e.target.value })}
+                  value={outputTopicDraft}
+                  onChange={(e) => setOutputTopicDraft(e.target.value)}
+                  onBlur={() => void commitMqttDraft()}
                   className="flex-1 min-w-0 px-2.5 py-1.5 rounded-[5px] border border-[#D1D1D1] font-mono text-[12px] bg-white focus:outline-none focus:border-[#0078D4]"
                 />
               </div>
@@ -698,10 +760,17 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
               <span>
                 Web Serial target: {config.mcuTarget} &nbsp;|&nbsp; Baud: 921600
               </span>
-              <span className="inline-flex items-center gap-1.5 text-[#107C10] font-medium">
-                <span className="w-2 h-2 rounded-full bg-[#107C10]" />
-                Ready
-              </span>
+              {serialSupported ? (
+                <span className="inline-flex items-center gap-1.5 text-[#107C10] font-medium">
+                  <span className="w-2 h-2 rounded-full bg-[#107C10]" />
+                  Web Serial Ready
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-[#8A5300] font-medium">
+                  <span className="w-2 h-2 rounded-full bg-[#D9822B]" />
+                  Web Serial Unsupported (Use .zip)
+                </span>
+              )}
             </div>
           </div>
         </section>
