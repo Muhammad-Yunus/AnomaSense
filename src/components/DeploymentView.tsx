@@ -13,6 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { isWebSerialSupported } from '../lib/webSerialClient';
+import {
+  generateCalibratedSineFromNode,
+  hasCalibratedSignalGenerator,
+} from '../shared/dspEngine';
 import type {
   DeploymentConfig,
   LiveSignalFrame,
@@ -71,6 +75,15 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
     setInputTopicDraft(config.inputTopic);
     setOutputTopicDraft(config.outputTopic);
   }, [config.projectId, config.mqttBroker, config.inputTopic, config.outputTopic]);
+
+  useEffect(() => {
+    setLiveTestResponse(null);
+    setLiveTestError(null);
+    setBinReadyToast(null);
+    setFlashModalOpen(false);
+    setFlashProgress(0);
+    setFlashStatus('');
+  }, [project.id]);
 
   const commitMqttDraft = async () => {
     if (
@@ -169,7 +182,12 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
   };
 
   const handleRunEndpointTest = async () => {
-    if (!liveFrame || liveFrame.ch2.length < 16) {
+    let samplesToTest: number[] | null =
+      liveFrame && liveFrame.ch2.length >= 16 ? liveFrame.ch2 : null;
+    if (!samplesToTest && hasCalibratedSignalGenerator(project)) {
+      samplesToTest = generateCalibratedSineFromNode(project, 1, false);
+    }
+    if (!samplesToTest || samplesToTest.length < 16) {
       setLiveTestError(
         'No live or CSV sample window loaded. Connect Web Serial, upload a CSV waveform, or run Calibrated Signal Gen first.'
       );
@@ -178,7 +196,7 @@ export const DeploymentView: React.FC<DeploymentViewProps> = ({
     setTestingEndpoint(true);
     setLiveTestError(null);
     try {
-      const resp = await onTestInference(liveFrame.ch2, config.plaintextToken);
+      const resp = await onTestInference(samplesToTest, config.plaintextToken);
       setLiveTestResponse(resp);
     } catch (err) {
       setLiveTestError(err instanceof Error ? err.message : 'Inference call failed');

@@ -941,3 +941,126 @@ export const INITIAL_CONNECTIONS_SEED: Omit<
     verified: true,
   },
 ];
+
+export function buildPipelineGraphForConfig(opts: {
+  domain: SignalDomain;
+  sourceLabel: string;
+  modelArch: string;
+  sampleRateHz?: number;
+  windowSize?: number;
+  hopSize?: number;
+  fftBins?: number;
+  windowFn?: WindowFunction;
+}): {
+  nodes: SignalFlowNode[];
+  edges: SignalFlowEdge[];
+  sampleRateHz: number;
+  windowSize: number;
+  hopSize: number;
+  fftBins: number;
+  windowFn: WindowFunction;
+} {
+  const srcLower = opts.sourceLabel.toLowerCase();
+  const sourceBlock: BlockTypeId = srcLower.includes('serial')
+    ? 'web_serial'
+    : srcLower.includes('rtu')
+    ? 'modbus_rtu'
+    : srcLower.includes('mqtt')
+    ? 'mqtt_sub'
+    : srcLower.includes('http')
+    ? 'http_ingest'
+    : srcLower.includes('csv')
+    ? 'csv_replay'
+    : srcLower.includes('synth') || srcLower.includes('calibrated') || srcLower.includes('gen')
+    ? 'sine_synth'
+    : 'modbus_tcp';
+
+  const sampleRateHz =
+    opts.sampleRateHz ??
+    (opts.domain === 'Biomedical / ECG'
+      ? 250
+      : opts.domain === 'Acoustic & Ultrasonic'
+      ? 2000
+      : opts.domain === 'Thermal & Process'
+      ? 100
+      : 500);
+  const windowSize = opts.windowSize ?? 256;
+  const hopSize = opts.hopSize ?? Math.max(16, Math.round(windowSize / 2));
+  const fftBins = opts.fftBins ?? Math.max(32, Math.round(windowSize / 2));
+  const windowFn: WindowFunction = opts.windowFn ?? 'Hanning';
+
+  const prepBlock: BlockTypeId =
+    opts.domain === 'Biomedical / ECG'
+      ? 'notch_50_60'
+      : opts.domain === 'Power & Current'
+      ? 'dc_remove'
+      : opts.domain === 'Thermal & Process'
+      ? 'moving_avg'
+      : opts.domain === 'Acoustic & Ultrasonic'
+      ? 'butter_highpass'
+      : 'butter_bandpass';
+
+  const archLower = opts.modelArch.toLowerCase();
+  const dspBlock: BlockTypeId = archLower.includes('wavelet')
+    ? 'haar_dwt'
+    : opts.domain === 'Biomedical / ECG'
+    ? 'hjorth_params'
+    : opts.domain === 'Power & Current'
+    ? 'thd_analyzer'
+    : 'fft_radix2';
+
+  const anomalyBlock: BlockTypeId = archLower.includes('autoencoder')
+    ? 'autoencoder_mse'
+    : archLower.includes('lof')
+    ? 'lof_detector'
+    : archLower.includes('mahalanobis')
+    ? 'mahalanobis_dist'
+    : archLower.includes('ewma')
+    ? 'ewma_control'
+    : 'isolation_forest';
+
+  const classifierBlock: BlockTypeId = archLower.includes('random forest')
+    ? 'random_forest'
+    : archLower.includes('svm')
+    ? 'svm_linear'
+    : archLower.includes('knn')
+    ? 'knn_classifier'
+    : archLower.includes('lda')
+    ? 'lda_classifier'
+    : 'cnn_1d';
+
+  const prepParams: Record<string, string | number> | undefined =
+    prepBlock === 'butter_bandpass'
+      ? { lowHz: 10, highHz: Math.max(25, Math.min(210, Math.round(sampleRateHz * 0.42))), order: 2 }
+      : prepBlock === 'butter_highpass'
+      ? { cutoffHz: Math.max(5, Math.min(40, Math.round(sampleRateHz * 0.04))), order: 2 }
+      : undefined;
+
+  const prepSubtitle =
+    prepBlock === 'butter_bandpass' && prepParams
+      ? `Passband: ${prepParams.lowHz}–${prepParams.highHz} Hz`
+      : undefined;
+
+  const { nodes, edges } = makeStandardGraph({
+    sourceBlock,
+    sourceTitle: BLOCK_SPEC_MAP[sourceBlock].label,
+    sourceSub: BLOCK_SPEC_MAP[sourceBlock].defaultSubtitle,
+    sourceParams:
+      sourceBlock === 'sine_synth'
+        ? { fundamentalHz: 50, amplitude: 2.0, noiseStd: 0.15, sampleRateHz }
+        : undefined,
+    prepBlock,
+    prepSubtitle,
+    prepParams,
+    dspBlock,
+    anomalyBlock,
+    classifierBlock,
+    windowSize,
+    hopSize,
+    fftBins,
+    windowFn,
+  });
+
+  return { nodes, edges, sampleRateHz, windowSize, hopSize, fftBins, windowFn };
+}
+

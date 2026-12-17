@@ -110,6 +110,9 @@ export default function App() {
   );
   const projectsRef = useRef<ProjectItem[]>(projects);
   projectsRef.current = projects;
+  const activeProjectIdRef = useRef<number>(activeProject?.id ?? 0);
+  activeProjectIdRef.current = activeProject?.id ?? 0;
+  const runFrameInFlightRef = useRef<boolean>(false);
 
   // Check existing HttpOnly cookie session on boot (zero localStorage)
   useEffect(() => {
@@ -317,10 +320,56 @@ export default function App() {
     [csvDataset]
   );
 
+  const extractProjectMetadataPatch = useCallback(
+    (nodes: SignalFlowNode[], prevProj: ProjectItem) => {
+      let windowSize = prevProj.windowSize;
+      let hopSize = prevProj.hopSize;
+      let fftBins = prevProj.fftBins;
+      let windowFn = prevProj.windowFn;
+
+      const winNode = nodes.find((n) => n.data.blockId === 'sliding_window');
+      if (winNode) {
+        const ws = Number(winNode.data.params?.windowSize);
+        const hs = Number(winNode.data.params?.hopSize);
+        if (Number.isFinite(ws) && ws >= 16) {
+          windowSize = Math.max(16, Math.min(4096, Math.round(ws)));
+        }
+        if (Number.isFinite(hs) && hs >= 8) {
+          hopSize = Math.max(8, Math.min(4096, Math.round(hs)));
+        }
+      }
+
+      const fftNode = nodes.find((n) => n.data.blockId === 'fft_radix2');
+      const winFnNode = fftNode ?? nodes.find((n) => n.data.blockId === 'window_hanning');
+      if (fftNode) {
+        const bins = Number(fftNode.data.params?.fftBins);
+        if (Number.isFinite(bins) && bins >= 16) {
+          fftBins = Math.max(16, Math.min(2048, Math.round(bins)));
+        }
+      }
+      const rawFn = String(winFnNode?.data.params?.windowFn ?? '');
+      if (
+        rawFn === 'Hanning' ||
+        rawFn === 'Hamming' ||
+        rawFn === 'Blackman' ||
+        rawFn === 'Rectangular'
+      ) {
+        windowFn = rawFn;
+      }
+
+      return { windowSize, hopSize, fftBins, windowFn };
+    },
+    []
+  );
+
   const pendingGraphSaveRef = useRef<{
     projectId: number;
     nodes: SignalFlowNode[];
     edges: SignalFlowEdge[];
+    windowSize: number;
+    hopSize: number;
+    fftBins: number;
+    windowFn: ProjectItem['windowFn'];
   } | null>(null);
   const graphSaveTimerRef = useRef<number | null>(null);
   const graphSaveInFlightRef = useRef<Promise<void> | null>(null);
@@ -340,6 +389,10 @@ export default function App() {
           body: JSON.stringify({
             nodes: pending.nodes,
             edges: pending.edges,
+            windowSize: pending.windowSize,
+            hopSize: pending.hopSize,
+            fftBins: pending.fftBins,
+            windowFn: pending.windowFn,
           }),
         }
       )
@@ -364,14 +417,20 @@ export default function App() {
       ch3?: number[];
     }): Promise<boolean> => {
       if (!activeProject || !user) return false;
-      await flushPendingGraphSave(activeProject.id);
-      frameCounterRef.current += 1;
-      const csvNext = opts?.samples ? undefined : getNextSampleWindow(activeProject);
-      const samples = opts?.samples ?? csvNext?.samples;
-      const groundTruthLabel = csvNext?.groundTruthLabel;
+      if (runFrameInFlightRef.current && !opts?.forceAnomaly) {
+        return false;
+      }
+      const targetProjectId = activeProject.id;
+      runFrameInFlightRef.current = true;
       try {
+        await flushPendingGraphSave(targetProjectId);
+        frameCounterRef.current += 1;
+        const csvNext = opts?.samples ? undefined : getNextSampleWindow(activeProject);
+        const samples = opts?.samples ?? csvNext?.samples;
+        const groundTruthLabel = csvNext?.groundTruthLabel;
+
         const res = await apiFetch<{ frame: LiveSignalFrame; log: LogEntry | null }>(
-          `/api/projects/${activeProject.id}/run-frame`,
+          `/api/projects/${targetProjectId}/run-frame`,
           {
             method: 'POST',
             body: JSON.stringify({
@@ -387,6 +446,9 @@ export default function App() {
             }),
           }
         );
+        if (activeProjectIdRef.current !== targetProjectId) {
+          return false;
+        }
         historyRef.current = res.frame.anomalyHistory;
         setLiveFrame(res.frame);
         if (res.frame.ch2.length >= 16) {
@@ -395,9 +457,12 @@ export default function App() {
             res.frame.ch2,
           ];
         }
-        await refreshActiveProjectTelemetry(activeProject.id);
+        await refreshActiveProjectTelemetry(targetProjectId);
         return true;
       } catch (err) {
+        if (activeProjectIdRef.current !== targetProjectId) {
+          return false;
+        }
         const message =
           err instanceof Error ? err.message : 'No live signal input available.';
         setIsRunning(false);
@@ -409,6 +474,8 @@ export default function App() {
           isAnomaly: false,
         });
         return false;
+      } finally {
+        runFrameInFlightRef.current = false;
       }
     },
     [
@@ -591,12 +658,18 @@ export default function App() {
         return;
       }
 
-      const updatedProj: ProjectItem = { ...prevProj, nodes, edges };
+      const metaPatch = extractProjectMetadataPatch(nodes, prevProj);
+      const updatedProj: ProjectItem = { ...prevProj, nodes, edges, ...metaPatch };
       setProjects((prev) =>
-        prev.map((p) => (p.id === projectId ? { ...p, nodes, edges } : p))
+        prev.map((p) => (p.id === projectId ? updatedProj : p))
       );
 
-      pendingGraphSaveRef.current = { projectId, nodes, edges };
+      pendingGraphSaveRef.current = {
+        projectId,
+        nodes,
+        edges,
+        ...metaPatch,
+      };
       if (graphSaveTimerRef.current) window.clearTimeout(graphSaveTimerRef.current);
       graphSaveTimerRef.current = window.setTimeout(() => {
         void flushPendingGraphSave(projectId);
@@ -618,7 +691,7 @@ export default function App() {
         });
       }
     },
-    [flushPendingGraphSave, isRunning, user?.anomalyThreshold]
+    [extractProjectMetadataPatch, flushPendingGraphSave, isRunning, user?.anomalyThreshold]
   );
 
   const handleSaveCanvas = async () => {
@@ -627,14 +700,28 @@ export default function App() {
       window.clearTimeout(graphSaveTimerRef.current);
       graphSaveTimerRef.current = null;
     }
+    const pending =
+      pendingGraphSaveRef.current?.projectId === activeProject.id
+        ? pendingGraphSaveRef.current
+        : null;
+    const latestProj =
+      projectsRef.current.find((p) => p.id === activeProject.id) ?? activeProject;
+    const nodesToSave = pending?.nodes ?? latestProj.nodes;
+    const edgesToSave = pending?.edges ?? latestProj.edges;
+    const metaPatch = extractProjectMetadataPatch(nodesToSave, latestProj);
     pendingGraphSaveRef.current = null;
+
     const res = await apiFetch<{ project: ProjectItem }>(
       `/api/projects/${activeProject.id}`,
       {
         method: 'PATCH',
         body: JSON.stringify({
-          nodes: activeProject.nodes,
-          edges: activeProject.edges,
+          nodes: nodesToSave,
+          edges: edgesToSave,
+          windowSize: metaPatch.windowSize,
+          hopSize: metaPatch.hopSize,
+          fftBins: metaPatch.fftBins,
+          windowFn: metaPatch.windowFn,
         }),
       }
     );
@@ -705,6 +792,21 @@ export default function App() {
       setProjects((prev) =>
         prev.map((p) => (p.id === res.project.id ? res.project : p))
       );
+      setLiveFrame((prevFrame) => {
+        if (!prevFrame || prevFrame.ch2.length < 16) return prevFrame;
+        const reEvaluated = executePipelineGraph({
+          project: res.project,
+          rawSignal: prevFrame.ch2,
+          ch1: prevFrame.ch1,
+          ch2: prevFrame.ch2,
+          ch3: prevFrame.ch3,
+          frameNumber: prevFrame.frameNumber,
+          prevHistory: prevFrame.anomalyHistory.slice(0, -1),
+          thresholdOverride: user?.anomalyThreshold,
+        });
+        historyRef.current = reEvaluated.anomalyHistory;
+        return reEvaluated;
+      });
       await refreshActiveProjectTelemetry(activeProject.id);
     } catch (err) {
       handleAppendLog({
@@ -884,6 +986,23 @@ export default function App() {
   const handleChangeThreshold = async (val: number) => {
     if (!user) return;
     setUser({ ...user, anomalyThreshold: val });
+    if (activeProject) {
+      setLiveFrame((prevFrame) => {
+        if (!prevFrame || prevFrame.ch2.length < 16) return prevFrame;
+        const reEvaluated = executePipelineGraph({
+          project: activeProject,
+          rawSignal: prevFrame.ch2,
+          ch1: prevFrame.ch1,
+          ch2: prevFrame.ch2,
+          ch3: prevFrame.ch3,
+          frameNumber: prevFrame.frameNumber,
+          prevHistory: prevFrame.anomalyHistory.slice(0, -1),
+          thresholdOverride: val,
+        });
+        historyRef.current = reEvaluated.anomalyHistory;
+        return reEvaluated;
+      });
+    }
     apiFetch<{ user: AuthUser }>('/api/auth/settings', {
       method: 'PATCH',
       body: JSON.stringify({ anomalyThreshold: val }),

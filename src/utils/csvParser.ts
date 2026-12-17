@@ -8,6 +8,40 @@ export interface ParsedCsvDataset {
 }
 
 const LABEL_HEADER_REGEX = /^(label|label_id|label_name|class|class_name|target|category|id|timestamp|time|index)$/i;
+const SIGNAL_HEADER_HINT_REGEX = /^(val|value|signal|ch2|ecg|accel|vibration|current|voltage|amp|amplitude|sensor|reading)$/i;
+
+function detectDelimiter(headerLine: string): ',' | '\t' | ';' {
+  const commas = (headerLine.match(/,/g) ?? []).length;
+  const tabs = (headerLine.match(/\t/g) ?? []).length;
+  const semis = (headerLine.match(/;/g) ?? []).length;
+  if (tabs >= commas && tabs >= semis && tabs > 0) return '\t';
+  if (semis > commas && semis > 0) return ';';
+  return ',';
+}
+
+function splitCsvRow(line: string, delimiter: ',' | '\t' | ';'): string[] {
+  const cells: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
 
 /**
  * Parses either:
@@ -32,7 +66,8 @@ export function parseCsvDataset(text: string): ParsedCsvDataset {
     };
   }
 
-  const firstParts = lines[0].split(/[,\t;]+/).map((p) => p.trim());
+  const delimiter = detectDelimiter(lines[0]);
+  const firstParts = splitCsvRow(lines[0], delimiter);
   const firstIsHeader = firstParts.some((p) => p !== '' && !Number.isFinite(Number(p)));
   const headerCols = firstIsHeader ? firstParts : [];
   const dataLines = firstIsHeader ? lines.slice(1) : lines;
@@ -49,7 +84,7 @@ export function parseCsvDataset(text: string): ParsedCsvDataset {
   }
 
   // Detect wide-row window schema: >= 16 signal columns per row
-  const sampleRowParts = dataLines[0].split(/[,\t;]+/).map((p) => p.trim());
+  const sampleRowParts = splitCsvRow(dataLines[0], delimiter);
   const signalColIndices: number[] = [];
   let labelNameColIdx = -1;
 
@@ -87,11 +122,16 @@ export function parseCsvDataset(text: string): ParsedCsvDataset {
     const labelSet = new Set<string>();
 
     for (const line of dataLines) {
-      const parts = line.split(/[,\t;]+/).map((p) => p.trim());
+      const parts = splitCsvRow(line, delimiter);
       const win: number[] = [];
       let valid = true;
       for (const colIdx of signalColIndices) {
-        const v = Number(parts[colIdx]);
+        const rawCell = parts[colIdx] ?? '';
+        if (rawCell === '') {
+          valid = false;
+          break;
+        }
+        const v = Number(rawCell);
         if (!Number.isFinite(v)) {
           valid = false;
           break;
@@ -120,11 +160,22 @@ export function parseCsvDataset(text: string): ParsedCsvDataset {
     };
   }
 
-  // Fallback: Tall column time-series format
+  // Fallback: Tall column time-series format (prefer explicit signal header column if found)
+  const hintedColIdx = firstIsHeader
+    ? headerCols.findIndex((col) => SIGNAL_HEADER_HINT_REGEX.test(col))
+    : -1;
   const flatSamples: number[] = [];
   for (const line of dataLines) {
-    const parts = line.split(/[,\t;]+/).map((p) => p.trim());
+    const parts = splitCsvRow(line, delimiter);
+    if (hintedColIdx >= 0 && parts[hintedColIdx] !== undefined && parts[hintedColIdx] !== '') {
+      const v = Number(parts[hintedColIdx]);
+      if (Number.isFinite(v)) {
+        flatSamples.push(v);
+        continue;
+      }
+    }
     const numericVals = parts
+      .filter((p) => p !== '')
       .map((p) => Number(p))
       .filter((v) => Number.isFinite(v));
     if (numericVals.length === 1) {

@@ -84,6 +84,9 @@ export async function connectWebSerialStream(opts: {
             if (done) break;
             if (!value) continue;
             lineBuffer += decoder.decode(value, { stream: true });
+            if (lineBuffer.length > 65536) {
+              lineBuffer = lineBuffer.slice(-8192);
+            }
             const lines = lineBuffer.split(/\r?\n/);
             lineBuffer = lines.pop() ?? '';
 

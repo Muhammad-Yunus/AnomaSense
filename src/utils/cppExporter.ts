@@ -45,6 +45,7 @@ export async function downloadCppLibraryZip(
   const hasMinMax = activeBlocks.includes('minmax_scaler') ? 1 : 0;
   const hasTeager = activeBlocks.includes('teager_energy') ? 1 : 0;
   const hasDwt = activeBlocks.includes('haar_dwt') ? 1 : 0;
+  const hasHysteresis = activeBlocks.includes('hysteresis_gate') ? 1 : 0;
 
   const lpNode = findNode('butter_lowpass');
   const hpNode = findNode('butter_highpass');
@@ -56,6 +57,7 @@ export async function downloadCppLibraryZip(
   const dsNode = findNode('downsample');
   const thdNode = findNode('thd_analyzer');
   const bandNode = findNode('band_energy_ratio');
+  const hystNode = findNode('hysteresis_gate');
 
   const lpCutHz = Number(lpNode?.data.params?.cutoffHz ?? 160);
   const hpCutHz = Number(hpNode?.data.params?.cutoffHz ?? 12);
@@ -70,6 +72,8 @@ export async function downloadCppLibraryZip(
   const thdFundHz = Number(thdNode?.data.params?.fundamentalHz ?? 0);
   const thdHarmonics = Math.max(2, Math.min(9, Math.round(Number(thdNode?.data.params?.harmonics ?? 5))));
   const splitHz = Number(bandNode?.data.params?.splitHz ?? project.sampleRateHz * 0.25);
+  const hystHigh = Number(hystNode?.data.params?.highThresh ?? 0.65);
+  const hystLow = Math.min(hystHigh, Number(hystNode?.data.params?.lowThresh ?? Math.max(0.1, hystHigh - 0.2)));
 
   const isModelCalibrated = Boolean(project.trainedModel) || hasCalibratedSignalGenerator(project);
   const calibrated =
@@ -154,6 +158,7 @@ export async function downloadCppLibraryZip(
 #define SF_STAGE_MINMAX       ${hasMinMax}
 #define SF_STAGE_TEAGER       ${hasTeager}
 #define SF_STAGE_HAAR_DWT     ${hasDwt}
+#define SF_STAGE_HYSTERESIS   ${hasHysteresis}
 
 // DSP Filter & Feature Parameters
 #define SF_LP_CUTOFF_HZ       ${lpCutHz.toFixed(2)}f
@@ -169,6 +174,8 @@ export async function downloadCppLibraryZip(
 #define SF_THD_FUND_HZ        ${thdFundHz.toFixed(2)}f
 #define SF_THD_HARMONICS      ${thdHarmonics}
 #define SF_BAND_SPLIT_HZ      ${splitHz.toFixed(2)}f
+#define SF_HYST_HIGH          ${hystHigh.toFixed(4)}f
+#define SF_HYST_LOW           ${hystLow.toFixed(4)}f
 
 static const char* SF_CLASS_LABELS[SF_NUM_CLASSES] = { ${classesList} };
 `;
@@ -510,7 +517,8 @@ void extract_spectral_features(const float* window_in, int len, float* fft_mag_o
     if (k < max_k) {
       float re = dsp_cplx[2 * k];
       float im = dsp_cplx[2 * k + 1];
-      fft_mag_out[k] = (2.0f * sqrtf(re * re + im * im)) / ((float)n_work * cg);
+      float scale = (k == 0) ? 1.0f : 2.0f;
+      fft_mag_out[k] = (scale * sqrtf(re * re + im * im)) / ((float)n_work * cg);
     } else {
       fft_mag_out[k] = 0.0f;
     }
@@ -524,7 +532,8 @@ void extract_spectral_features(const float* window_in, int len, float* fft_mag_o
       re += work[n] * cosf(omega * (float)n);
       im -= work[n] * sinf(omega * (float)n);
     }
-    fft_mag_out[k] = (2.0f * sqrtf(re * re + im * im)) / ((float)fft_n * cg);
+    float scale = (k == 0 || (fft_n % 2 == 0 && k == fft_n / 2)) ? 1.0f : 2.0f;
+    fft_mag_out[k] = (scale * sqrtf(re * re + im * im)) / ((float)fft_n * cg);
   }
 #endif
 }
@@ -697,7 +706,13 @@ InferenceResult run_inference(const float* raw_samples, int len) {
   float mahal = centroid_distance(feat, SF_FEAT_MEANS);
   float score = 1.0f / (1.0f + expf(-(mahal - 1.55f) * 1.65f));
   res.anomaly_score = score;
+#if SF_STAGE_HYSTERESIS
+  static bool hyst_latched = false;
+  hyst_latched = hyst_latched ? (score >= SF_HYST_LOW) : (score >= SF_HYST_HIGH);
+  res.is_anomaly = hyst_latched;
+#else
   res.is_anomaly = (score >= SF_ANOMALY_THRESHOLD);
+#endif
 
   float dists[SF_NUM_CLASSES];
   res.predicted_class_idx = 0;
@@ -750,7 +765,8 @@ void setup() {
 }
 
 void loop() {
-  const uint32_t sample_period_us = 1000000UL / SF_SAMPLE_RATE_HZ;
+  const uint32_t safe_sr = SF_SAMPLE_RATE_HZ > 0 ? SF_SAMPLE_RATE_HZ : 500;
+  const uint32_t sample_period_us = 1000000UL / safe_sr;
   for (int i = 0; i < SF_WINDOW_SIZE; ++i) {
     uint32_t ts = micros();
     int raw_adc = analogRead(SF_ADC_PIN);

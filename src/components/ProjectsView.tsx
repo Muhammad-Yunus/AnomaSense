@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Cpu,
   Copy,
@@ -52,6 +52,9 @@ type FilterKey =
   | 'Biomedical / ECG'
   | 'Acoustic & Ultrasonic'
   | 'Thermal & Process'
+  | 'Aerospace & IMU'
+  | 'Structural & Seismic'
+  | 'Hydraulic & Telemetry'
   | 'Deployed'
   | 'Draft / Experiment';
 
@@ -71,6 +74,20 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
 }) => {
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [menuOpenId, setMenuOpenId] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (menuOpenId === null) return;
+    const handleOutside = () => setMenuOpenId(null);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpenId(null);
+    };
+    window.addEventListener('click', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('click', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [menuOpenId]);
 
   const [newName, setNewName] = useState('Pump_Cavitation_Monitor');
   const [newDomain, setNewDomain] = useState<SignalDomain>('Vibration');
@@ -238,6 +255,9 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
     { key: 'Biomedical / ECG', label: 'Biomedical / ECG' },
     { key: 'Acoustic & Ultrasonic', label: 'Acoustic' },
     { key: 'Thermal & Process', label: 'Thermal & Process' },
+    { key: 'Aerospace & IMU', label: 'Aerospace & IMU' },
+    { key: 'Structural & Seismic', label: 'Structural & Seismic' },
+    { key: 'Hydraulic & Telemetry', label: 'Hydraulic' },
     { key: 'Deployed', label: 'Deployed' },
     { key: 'Draft / Experiment', label: 'Draft / Experiment' },
   ];
@@ -367,9 +387,10 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   <button
                     type="button"
                     aria-label="Project options"
-                    onClick={() =>
-                      setMenuOpenId(menuOpenId === project.id ? null : project.id)
-                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuOpenId(menuOpenId === project.id ? null : project.id);
+                    }}
                     className="p-1 rounded-[5px] border border-[#D1D1D1] bg-white hover:bg-[#F5F5F5] text-[#525252] cursor-pointer"
                   >
                     <MoreHorizontal className="w-4 h-4" />
@@ -485,6 +506,8 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
                   <option value="MQTT Sub">MQTT Sub</option>
                   <option value="Web Serial">Web Serial</option>
                   <option value="HTTP In">HTTP In</option>
+                  <option value="CSV Dataset">CSV Dataset</option>
+                  <option value="Calibrated Signal Gen">Calibrated Signal Gen</option>
                 </select>
               </div>
               <div>
@@ -542,8 +565,25 @@ export const ProjectsView: React.FC<ProjectsViewProps> = ({
             </div>
             <div className="p-5 space-y-3 text-[13px]">
               <p className="text-[#616161]">
-                Paste an exported AnomaSense JSON pipeline definition to persist it to the database.
+                Upload or paste an exported AnomaSense JSON pipeline definition to persist it to the database.
               </p>
+              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] border border-[#D1D1D1] bg-[#FAFAFA] hover:bg-[#F0F0F0] text-[12px] font-medium text-[#242424] cursor-pointer">
+                <Upload className="w-3.5 h-3.5 text-[#525252]" />
+                Choose .json file
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const txt = await file.text();
+                    setImportJson(txt);
+                    setImportError('');
+                    e.target.value = '';
+                  }}
+                />
+              </label>
               <textarea
                 rows={5}
                 value={importJson}

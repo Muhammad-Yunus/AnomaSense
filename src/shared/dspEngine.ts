@@ -974,8 +974,11 @@ function preprocessSignalStage(
         ) {
           windowFn = p.windowFn;
         }
-        if (id === 'fft_radix2' && typeof p.fftBins === 'number' && Number.isFinite(p.fftBins)) {
-          featureOpts.fftBins = Math.max(32, Math.min(256, Math.round(p.fftBins)));
+        if (id === 'fft_radix2') {
+          const parsedBins = Number(p.fftBins);
+          if (Number.isFinite(parsedBins) && parsedBins >= 16) {
+            featureOpts.fftBins = Math.max(32, Math.min(256, Math.round(parsedBins)));
+          }
         }
         break;
       case 'psd_welch':
@@ -1201,10 +1204,15 @@ export function executePipelineGraph(params: {
   const isNormalClass = (lbl: string) =>
     /normal|nominal|baseline|healthy|smooth|interictal|good/i.test(lbl);
 
-  const classes =
+  const centroidKeys = model?.classCentroids ? Object.keys(model.classCentroids) : [];
+  const baseClasses =
     project.classes.length >= 2
       ? project.classes
       : ['Fault Anomaly', 'Normal Baseline', 'Secondary Drift'];
+  const classes =
+    centroidKeys.length >= 2 && centroidKeys.some((k) => !baseClasses.includes(k))
+      ? Array.from(new Set([...baseClasses, ...centroidKeys])).slice(0, 8)
+      : baseClasses;
 
   let normalIdx = classes.findIndex((c) => isNormalClass(c));
   if (normalIdx === -1) normalIdx = classes.length >= 2 ? 1 : 0;
@@ -1460,7 +1468,7 @@ export function trainPipelineModel(
   project: ProjectItem,
   customWindows?: number[][],
   windowLabels?: string[]
-): { trainedModel: TrainedModelWeights; accuracyPct: number } {
+): { trainedModel: TrainedModelWeights; accuracyPct: number; trainedClasses?: string[] } {
   const hasRealWindows = Array.isArray(customWindows) && customWindows.length >= 3;
   const usesSignalGen = hasCalibratedSignalGenerator(project);
   if (!hasRealWindows && !usesSignalGen) {
@@ -1565,16 +1573,20 @@ export function trainPipelineModel(
     featureStds[i] = Number(Math.max(0.08, Math.sqrt(variance)).toFixed(4));
   }
 
-  const evalClasses = hasLabels
-    ? Array.from(new Set([...classes, ...grouped.keys()]))
-    : classes.slice(0, 3);
+  const distinctObserved = Array.from(grouped.keys()).filter((l) => l && l !== 'Unlabeled');
+  const trainedClasses =
+    hasLabels && distinctObserved.length >= 2 ? distinctObserved.slice(0, 8) : undefined;
+
+  const evalClasses = trainedClasses ?? classes.slice(0, 3);
+  let evalNormalIdx = evalClasses.findIndex((c) => isNormalClass(c));
+  if (evalNormalIdx === -1) evalNormalIdx = evalClasses.length >= 2 ? 1 : 0;
 
   const classCentroids: Record<string, number[]> = {};
   evalClasses.forEach((cls, ci) => {
     const grp = grouped.get(cls);
     if (grp && grp.length > 0) {
       classCentroids[cls] = meanVec(grp);
-    } else if (ci === normalIdx) {
+    } else if (ci === evalNormalIdx) {
       classCentroids[cls] = featureMeans;
     } else {
       classCentroids[cls] = featureMeans.map((m, fi) =>
@@ -1606,6 +1618,7 @@ export function trainPipelineModel(
 
   return {
     accuracyPct,
+    trainedClasses,
     trainedModel: {
       featureMeans,
       featureStds,

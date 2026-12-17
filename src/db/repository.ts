@@ -601,9 +601,19 @@ export async function createUserProject(
     const slug = `${input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
     const defaultClasses =
       input.domain === 'Biomedical / ECG'
-        ? ['PVC Arrhythmia', 'Normal Sinus', 'Atrial Flutter']
+        ? ['Normal (N)', 'Supraventricular (S)', 'Ventricular (V)']
         : input.domain === 'Power & Current'
         ? ['Harmonic Surge', 'Normal Grid', 'Phase Imbalance']
+        : input.domain === 'Acoustic & Ultrasonic'
+        ? ['Cavitation Burst', 'Normal Flow', 'Valve Chatter']
+        : input.domain === 'Thermal & Process'
+        ? ['Thermal Runaway', 'Nominal Temp', 'Sensor Drift']
+        : input.domain === 'Aerospace & IMU'
+        ? ['Rotor Flutter', 'Stable Flight', 'Turbulence']
+        : input.domain === 'Structural & Seismic'
+        ? ['Resonance Spike', 'Ambient Microtremor', 'Joint Slip']
+        : input.domain === 'Hydraulic & Telemetry'
+        ? ['Pressure Hammer', 'Nominal Pressure', 'Cavitation Drop']
         : ['Bearing Fault', 'Normal', 'Unbalance'];
     const classes =
       Array.isArray(input.classes) && input.classes.length >= 2
@@ -748,6 +758,7 @@ export async function updateUserProject(
     status: ProjectStatus;
     accuracyPct: number;
     trainedModel: TrainedModelWeights;
+    classes: string[];
     windowSize: number;
     hopSize: number;
     fftBins: number;
@@ -763,6 +774,10 @@ export async function updateUserProject(
     if (patch.accuracyPct !== undefined) values['accuracyPct'] = patch.accuracyPct;
     if (patch.trainedModel !== undefined)
       values['trainedModelJson'] = JSON.stringify(patch.trainedModel);
+    if (Array.isArray(patch.classes) && patch.classes.length >= 2)
+      values['classesJson'] = JSON.stringify(
+        patch.classes.map((c) => String(c).trim()).filter(Boolean).slice(0, 6)
+      );
     if (patch.windowSize !== undefined) values['windowSize'] = patch.windowSize;
     if (patch.hopSize !== undefined) values['hopSize'] = patch.hopSize;
     if (patch.fftBins !== undefined) values['fftBins'] = patch.fftBins;
@@ -1241,13 +1256,19 @@ export async function getTelemetryForProject(
       };
     });
 
-    const totalRequests = chronological.length;
-    const anomalyCount = chronological.filter((r) => Boolean(r.isAnomaly)).length;
+    const inferenceLogs = chronological.filter(
+      (r) =>
+        r.latencyMs !== null ||
+        r.predictedClass !== null ||
+        Boolean(r.isAnomaly)
+    );
+    const totalRequests = inferenceLogs.length;
+    const anomalyCount = inferenceLogs.filter((r) => Boolean(r.isAnomaly)).length;
     const errorCount = chronological.filter((r) => r.level === 'ERROR').length;
     const anomalyRatePct =
       totalRequests > 0 ? Number(((anomalyCount / totalRequests) * 100).toFixed(2)) : 0;
 
-    const latencies = chronological
+    const latencies = inferenceLogs
       .map((r) => r.latencyMs)
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
       .sort((a, b) => a - b);
@@ -1259,7 +1280,7 @@ export async function getTelemetryForProject(
     };
 
     const classCounts = new Map<string, number>();
-    for (const r of chronological) {
+    for (const r of inferenceLogs) {
       if (r.predictedClass) {
         classCounts.set(r.predictedClass, (classCounts.get(r.predictedClass) ?? 0) + 1);
       }
@@ -1274,7 +1295,7 @@ export async function getTelemetryForProject(
       pct: Number(((count / classTotal) * 100).toFixed(1)),
     }));
 
-    const recentSeries = chronological.slice(-28).map((r) => {
+    const recentSeries = inferenceLogs.slice(-28).map((r) => {
       const dt = r.createdAt instanceof Date ? r.createdAt : new Date(r.createdAt);
       return {
         timestamp: dt.toTimeString().slice(0, 8),

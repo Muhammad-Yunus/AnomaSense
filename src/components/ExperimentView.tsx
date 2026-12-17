@@ -282,7 +282,7 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
     if (syncTimeoutRef.current) window.clearTimeout(syncTimeoutRef.current);
     syncTimeoutRef.current = window.setTimeout(() => {
       onUpdateProjectGraph(project.id, nodes, edges);
-    }, 220);
+    }, 80);
     return () => {
       if (syncTimeoutRef.current) window.clearTimeout(syncTimeoutRef.current);
     };
@@ -329,7 +329,19 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
 
   const onConnect = useCallback(
     (connection: Connection) => {
-      setEdges((eds) => addEdge({ ...connection, type: 'default' }, eds));
+      if (!connection.source || !connection.target) return;
+      if (connection.source === connection.target) return;
+      setEdges((eds) => {
+        const exists = eds.some(
+          (e) =>
+            e.source === connection.source &&
+            e.target === connection.target &&
+            (e.sourceHandle ?? null) === (connection.sourceHandle ?? null) &&
+            (e.targetHandle ?? null) === (connection.targetHandle ?? null)
+        );
+        if (exists) return eds;
+        return addEdge({ ...connection, type: 'default' }, eds);
+      });
     },
     [setEdges]
   );
@@ -396,10 +408,15 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
     if (!selectedNode) return;
     const baseVal =
       selectedNode.data.params?.[key] ?? selectedNodeSpec?.defaultParams?.[key];
-    const parsedVal =
-      typeof baseVal === 'number' && rawVal !== '' && Number.isFinite(Number(rawVal))
-        ? Number(rawVal)
-        : rawVal;
+    const isNumericParam = typeof baseVal === 'number';
+    if (isNumericParam && rawVal.trim() === '') {
+      return;
+    }
+    const parsedNum = Number(rawVal);
+    if (isNumericParam && !Number.isFinite(parsedNum)) {
+      return;
+    }
+    const parsedVal = isNumericParam ? parsedNum : rawVal;
     setNodes((nds) =>
       nds.map((n) => {
         if (n.id !== selectedNode.id) return n;
@@ -1057,18 +1074,45 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
                               <label className="text-[11.5px] font-mono text-[#525252] truncate">
                                 {key}
                               </label>
-                              <input
-                                type={typeof val === 'number' ? 'number' : 'text'}
-                                step="any"
-                                value={val}
-                                placeholder={
-                                  typeof val === 'string' && val === '' ? 'Not set' : undefined
-                                }
-                                onChange={(e) =>
-                                  handleUpdateSelectedParam(key, e.target.value)
-                                }
-                                className="w-36 px-2.5 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] text-right bg-white focus:outline-none focus:border-[#0078D4]"
-                              />
+                              {key === 'windowFn' ? (
+                                <select
+                                  value={String(val)}
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] bg-white focus:outline-none focus:border-[#0078D4]"
+                                >
+                                  <option value="Hanning">Hanning</option>
+                                  <option value="Hamming">Hamming</option>
+                                  <option value="Blackman">Blackman</option>
+                                  <option value="Rectangular">Rectangular</option>
+                                </select>
+                              ) : key === 'speed' ? (
+                                <select
+                                  value={String(val)}
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] bg-white focus:outline-none focus:border-[#0078D4]"
+                                >
+                                  <option value="0.5x">0.5x</option>
+                                  <option value="1.0x">1.0x</option>
+                                  <option value="2.0x">2.0x</option>
+                                </select>
+                              ) : (
+                                <input
+                                  type={typeof val === 'number' ? 'number' : 'text'}
+                                  step="any"
+                                  value={val}
+                                  placeholder={
+                                    typeof val === 'string' && val === '' ? 'Not set' : undefined
+                                  }
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2.5 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] text-right bg-white focus:outline-none focus:border-[#0078D4]"
+                                />
+                              )}
                             </div>
                           ))}
                         </div>
@@ -1165,51 +1209,51 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
 
                             {liveFrame.isAnomaly &&
                               liveFrame.anomalyBandStart !== null &&
-                              liveFrame.anomalyBandEnd !== null && (
-                                <g>
-                                  <rect
-                                    x={liveFrame.anomalyBandStart * oscWidth}
-                                    y={0}
-                                    width={
-                                      (liveFrame.anomalyBandEnd -
-                                        liveFrame.anomalyBandStart) *
+                              liveFrame.anomalyBandEnd !== null && (() => {
+                                const bandCenterX = Math.max(
+                                  46,
+                                  Math.min(
+                                    oscWidth - 46,
+                                    ((liveFrame.anomalyBandStart + liveFrame.anomalyBandEnd) / 2) *
                                       oscWidth
-                                    }
-                                    height={oscHeight}
-                                    fill="rgba(197, 15, 31, 0.12)"
-                                  />
-                                  <text
-                                    x={
-                                      ((liveFrame.anomalyBandStart +
-                                        liveFrame.anomalyBandEnd) /
-                                        2) *
-                                      oscWidth
-                                    }
-                                    y={14}
-                                    textAnchor="middle"
-                                    fill="#C50F1F"
-                                    fontSize="8.5"
-                                    fontWeight="700"
-                                  >
-                                    ANOMALY SPIKE
-                                  </text>
-                                  <text
-                                    x={
-                                      ((liveFrame.anomalyBandStart +
-                                        liveFrame.anomalyBandEnd) /
-                                        2) *
-                                      oscWidth
-                                    }
-                                    y={24}
-                                    textAnchor="middle"
-                                    fill="#C50F1F"
-                                    fontSize="8.5"
-                                    fontWeight="700"
-                                  >
-                                    DETECTED
-                                  </text>
-                                </g>
-                              )}
+                                  )
+                                );
+                                return (
+                                  <g>
+                                    <rect
+                                      x={liveFrame.anomalyBandStart * oscWidth}
+                                      y={0}
+                                      width={
+                                        (liveFrame.anomalyBandEnd -
+                                          liveFrame.anomalyBandStart) *
+                                        oscWidth
+                                      }
+                                      height={oscHeight}
+                                      fill="rgba(197, 15, 31, 0.12)"
+                                    />
+                                    <text
+                                      x={bandCenterX}
+                                      y={14}
+                                      textAnchor="middle"
+                                      fill="#C50F1F"
+                                      fontSize="8.5"
+                                      fontWeight="700"
+                                    >
+                                      ANOMALY SPIKE
+                                    </text>
+                                    <text
+                                      x={bandCenterX}
+                                      y={24}
+                                      textAnchor="middle"
+                                      fill="#C50F1F"
+                                      fontSize="8.5"
+                                      fontWeight="700"
+                                    >
+                                      DETECTED
+                                    </text>
+                                  </g>
+                                );
+                              })()}
 
                             {liveFrame.ch1.length > 0 && (
                               <polyline

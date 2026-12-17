@@ -50,6 +50,7 @@ import {
   hasCalibratedSignalGenerator,
   trainPipelineModel,
 } from './src/shared/dspEngine.ts';
+import { buildPipelineGraphForConfig } from './src/shared/presetProjects.ts';
 import type {
   ConnectionCategory,
   ConnectionProtocol,
@@ -356,11 +357,15 @@ async function startServer() {
   app.delete('/api/auth/account', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.authUser!.uid;
+      const userProjects = await getUserProjects(uid);
       const deleted = await deleteUserAccount(uid);
       clearSessionCookie(req, res);
       if (!deleted) {
         res.status(404).json({ error: 'Account not found.' });
         return;
+      }
+      for (const proj of userProjects) {
+        liveFrameStore.delete(proj.id);
       }
       res.json({ ok: true });
     } catch (error) {
@@ -393,14 +398,26 @@ async function startServer() {
         return;
       }
 
-      const existing = await getUserProjects(req.authUser!.uid);
-      const template = existing[0];
-      const nodes: SignalFlowNode[] = Array.isArray(req.body?.nodes)
-        ? req.body.nodes
-        : template?.nodes ?? [];
-      const edges: SignalFlowEdge[] = Array.isArray(req.body?.edges)
-        ? req.body.edges
-        : template?.edges ?? [];
+      const hasExplicitGraph =
+        Array.isArray(req.body?.nodes) &&
+        req.body.nodes.length > 0 &&
+        Array.isArray(req.body?.edges);
+
+      const generated = hasExplicitGraph
+        ? null
+        : buildPipelineGraphForConfig({
+            domain,
+            sourceLabel,
+            modelArch,
+            sampleRateHz: typeof req.body?.sampleRateHz === 'number' ? req.body.sampleRateHz : undefined,
+            windowSize: typeof req.body?.windowSize === 'number' ? req.body.windowSize : undefined,
+            hopSize: typeof req.body?.hopSize === 'number' ? req.body.hopSize : undefined,
+            fftBins: typeof req.body?.fftBins === 'number' ? req.body.fftBins : undefined,
+            windowFn: typeof req.body?.windowFn === 'string' ? (req.body.windowFn as WindowFunction) : undefined,
+          });
+
+      const nodes: SignalFlowNode[] = hasExplicitGraph ? req.body.nodes : generated!.nodes;
+      const edges: SignalFlowEdge[] = hasExplicitGraph ? req.body.edges : generated!.edges;
 
       const created = await createUserProject(req.authUser!.uid, {
         name,
@@ -409,11 +426,26 @@ async function startServer() {
         modelArch,
         nodes,
         edges,
-        sampleRateHz: typeof req.body?.sampleRateHz === 'number' ? req.body.sampleRateHz : undefined,
-        windowSize: typeof req.body?.windowSize === 'number' ? req.body.windowSize : undefined,
-        hopSize: typeof req.body?.hopSize === 'number' ? req.body.hopSize : undefined,
-        fftBins: typeof req.body?.fftBins === 'number' ? req.body.fftBins : undefined,
-        windowFn: typeof req.body?.windowFn === 'string' ? (req.body.windowFn as WindowFunction) : undefined,
+        sampleRateHz:
+          typeof req.body?.sampleRateHz === 'number'
+            ? req.body.sampleRateHz
+            : generated?.sampleRateHz,
+        windowSize:
+          typeof req.body?.windowSize === 'number'
+            ? req.body.windowSize
+            : generated?.windowSize,
+        hopSize:
+          typeof req.body?.hopSize === 'number'
+            ? req.body.hopSize
+            : generated?.hopSize,
+        fftBins:
+          typeof req.body?.fftBins === 'number'
+            ? req.body.fftBins
+            : generated?.fftBins,
+        windowFn:
+          typeof req.body?.windowFn === 'string'
+            ? (req.body.windowFn as WindowFunction)
+            : generated?.windowFn,
         classes: Array.isArray(req.body?.classes) ? req.body.classes : undefined,
       });
       res.status(201).json({ project: created });
@@ -475,6 +507,7 @@ async function startServer() {
         res.status(404).json({ error: 'Project not found' });
         return;
       }
+      liveFrameStore.delete(projectId);
       res.json({ ok: true });
     } catch (error) {
       console.error('Delete project error:', error);
@@ -519,17 +552,22 @@ async function startServer() {
       }
       const trainLatencyMs = Math.max(0.2, Number((performance.now() - t0).toFixed(2)));
 
-      const { trainedModel, accuracyPct } = result;
+      const { trainedModel, accuracyPct, trainedClasses } = result;
       const updated = await updateUserProject(req.authUser!.uid, projectId, {
         trainedModel,
         accuracyPct,
+        classes:
+          Array.isArray(trainedClasses) && trainedClasses.length >= 2
+            ? trainedClasses
+            : undefined,
       });
 
+      const activeClasses = updated?.classes ?? project.classes;
       const normalClass =
-        project.classes.find((c) =>
+        activeClasses.find((c) =>
           /normal|nominal|baseline|healthy|smooth|interictal|good/i.test(c)
         ) ??
-        project.classes[0] ??
+        activeClasses[0] ??
         'Normal';
 
       const log = await insertTelemetryLog({

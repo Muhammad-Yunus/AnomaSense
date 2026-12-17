@@ -85,11 +85,17 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
   const [draft, setDraft] = useState<DataSourceConnection | null>(selectedConn ?? null);
   const [passwordInput, setPasswordInput] = useState('');
 
+  const prevSelectedIdRef = useRef<number>(selectedConn?.id ?? 0);
   useEffect(() => {
+    const nextId = selectedConn?.id ?? 0;
+    if (prevSelectedIdRef.current !== nextId) {
+      prevSelectedIdRef.current = nextId;
+      setProbeMsg(null);
+      setCsvPreview(null);
+    }
     if (selectedConn) {
       setDraft({ ...selectedConn });
       setPasswordInput('');
-      setProbeMsg(null);
     }
   }, [selectedConn]);
 
@@ -753,7 +759,29 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
                 </label>
                 <select
                   value={newProtocol}
-                  onChange={(e) => setNewProtocol(e.target.value as ConnectionProtocol)}
+                  onChange={(e) => {
+                    const nextProto = e.target.value as ConnectionProtocol;
+                    setNewProtocol(nextProto);
+                    if (nextProto === 'Modbus TCP') {
+                      setNewUrl('192.168.10.45:502');
+                      setNewTopic('0x4001-0x4008 (Holding)');
+                    } else if (nextProto === 'Modbus RTU') {
+                      setNewUrl('COM4 @ 115200');
+                      setNewTopic('0x3000-0x3008 (Input)');
+                    } else if (nextProto === 'MQTT Subscriber (TLS)') {
+                      setNewUrl('mqtts://broker.plant.local:8883');
+                      setNewTopic('sensors/line_a/#');
+                    } else if (nextProto === 'HTTP Webhook (REST)') {
+                      setNewUrl('https://telemetry.plant.local/ingest');
+                      setNewTopic('/api/v1/predict/stream');
+                    } else if (nextProto === 'Web Serial (UART)') {
+                      setNewUrl('USB-UART @ 921600 bps');
+                      setNewTopic('CSV / JSON Frame Stream');
+                    } else {
+                      setNewUrl('/assets/dataset.csv');
+                      setNewTopic('Cols: signal_ch0..chN');
+                    }
+                  }}
                   className="w-full px-3 py-1.5 rounded-[6px] border border-[#D1D1D1] bg-white focus:outline-none focus:border-[#0078D4]"
                 >
                   <option value="Modbus TCP">Modbus TCP</option>
@@ -766,7 +794,7 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
               </div>
               <div>
                 <label className="block font-medium text-[#242424] mb-1">
-                  Endpoint / Host / Port
+                  {getUrlLabel(newProtocol)}
                 </label>
                 <input
                   type="text"
@@ -778,7 +806,7 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
               </div>
               <div>
                 <label className="block font-medium text-[#242424] mb-1">
-                  Topic / Register Range
+                  {getTopicLabel(newProtocol)}
                 </label>
                 <input
                   type="text"

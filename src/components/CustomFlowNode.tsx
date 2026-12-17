@@ -373,18 +373,24 @@ export const CustomFlowNode: React.FC<NodeProps<SignalFlowNode>> = ({
     }
 
     if (cat === 'ML CLASSIFIERS') {
-      const scores = frame.classScores;
+      const topScores = [...frame.classScores].sort((a, b) => b.pct - a.pct).slice(0, 3);
       return (
-        <div className="rounded-[5px] bg-[#F7FAFD] border border-[#E5ECF4] px-2.5 py-2 space-y-1.5">
-          {scores.slice(0, 3).map((s) => (
-            <div key={s.label} className="w-full h-2 rounded-full bg-[#E5E9EE] overflow-hidden">
-              <div
-                className="h-full rounded-full transition-all duration-200"
-                style={{
-                  width: `${Math.max(4, s.pct)}%`,
-                  backgroundColor: s.isFault && frame.isAnomaly ? '#C50F1F' : '#6281A3',
-                }}
-              />
+        <div className="rounded-[5px] bg-[#F7FAFD] border border-[#E5ECF4] px-2 py-1.5 space-y-1">
+          {topScores.map((s) => (
+            <div key={s.label} title={`${s.label}: ${s.pct}%`} className="space-y-0.5">
+              <div className="flex items-center justify-between text-[8.5px] leading-tight text-[#425466]">
+                <span className="truncate max-w-[116px] font-medium">{s.label}</span>
+                <span className="font-mono tabular-nums">{Math.round(s.pct)}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-[#E5E9EE] overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-200"
+                  style={{
+                    width: `${Math.max(4, s.pct)}%`,
+                    backgroundColor: s.isFault && frame.isAnomaly ? '#C50F1F' : '#6281A3',
+                  }}
+                />
+              </div>
             </div>
           ))}
         </div>
