@@ -30,27 +30,27 @@ Engineers compose directed acyclic DSP graphs across **66 processing blocks** sp
 ## Application Screenshots
 
 ### 1. Projects Workspace (20 Domain-Calibrated Presets)
-Browse, filter, search, duplicate, or import domain pipelines across Vibration, Power & Current, Biomedical / ECG, Acoustic, Thermal, and Structural monitoring.
+Browse, filter, search, duplicate, or import pipelines across all 8 supported domains (`Vibration`, `Power & Current`, `Biomedical / ECG`, `Acoustic & Ultrasonic`, `Thermal & Process`, `Aerospace & IMU`, `Structural & Seismic`, and `Hydraulic & Telemetry`). New projects automatically generate a domain-, ingestion-source-, and model-architecture-matched 7-node DSP DAG, and existing pipelines can be imported via `.json` file upload or pasted JSON.
 
 ![Projects Workspace](docs/01-projects.png)
 
 ### 2. Visual Experiment Canvas & Live Signal Inspector
-Compose curved DAG signal pipelines from the 66-block library, inspect per-block parameters in the two-tab right inspector (`Live Signal Preview` | `Node Properties`), and stream real waveforms (such as 1,000-beat MIT-BIH ECG windows) with auto-scaled oscilloscope & spectral plots.
+Compose validated curved DAG pipelines from the 66-block library (with self-loop and duplicate-edge guards), configure `windowFn` / `speed` / DSP parameters in `Node Properties`, and stream real waveforms (such as 1,000-beat MIT-BIH ECG windows) with auto-scaled oscilloscope & spectral plots. Edits to `sliding_window` or `fft_radix2` parameters automatically synchronize project metadata and C++ firmware exports, while training or threshold changes immediately re-evaluate the active Inspector frame.
 
 ![Experiment Canvas](docs/02-experiment-canvas.png)
 
 ### 3. Data Sources & Encrypted Connection Manager
-Configure Modbus TCP/RTU, MQTT (TLS), HTTP Webhooks, Web Serial UART streams, and wide/tall CSV dataset archives with AES-256 encrypted secrets and live reachability probing.
+Configure Modbus TCP/RTU, MQTT (TLS), HTTP Webhooks, Web Serial UART streams, and wide/tall CSV dataset archives with protocol-aware defaults, AES-256-GCM encrypted secrets, live reachability probing, and inline CSV RMS/window previews.
 
 ![Data Sources](docs/03-data-sources.png)
 
 ### 4. Dual-Mode Deployment Workbench (REST API & ESP32-S3 Firmware)
-Rotate SHA-256 hashed Bearer API tokens, test real-time inference payloads, configure ESP32 / ESP32-S3 target quantization & flash/SRAM budgets, and export ready-to-compile C++ libraries.
+Rotate SHA-256 hashed Bearer API tokens, test live or calibrated-synth inference payloads directly against `POST /api/v1/predict/:slug`, configure ESP32 / ESP32-S3 quantization & Flash/SRAM budgets, and export ready-to-compile C++ libraries with single-sided FFT scaling parity and stateful Schmitt-trigger `hysteresis_gate` support.
 
 ![Deployment Workbench](docs/04-deployment.png)
 
 ### 5. Telemetry & Anomaly Logging Dashboard
-Monitor persisted throughput (`msg/s`), p50/p95/p99 latency, anomaly event bars, multi-class prediction breakdown, and searchable execution logs backed by PostgreSQL.
+Monitor persisted inference throughput (`msg/s`), `p50`/`p95`/`p99` latency, anomaly event bars, multi-class prediction breakdown (isolated from non-inference UI log events), and searchable execution logs backed by PostgreSQL.
 
 ![Telemetry and Logging](docs/05-telemetry-logging.png)
 
@@ -58,10 +58,10 @@ Monitor persisted throughput (`msg/s`), p50/p95/p99 latency, anomaly event bars,
 
 ## Key Capabilities
 
-- **Zero-Mock Real Signal Execution**: Enforces genuine input streams (Web Serial UART, live Modbus TCP FC `0x03`, HTTP/MQTT push, CSV replay, or explicit `sine_synth` block)—returning HTTP `422 NO_LIVE_SIGNAL` / `MISSING_TRAINING_DATA` when unconfigured.
-- **66-Block Mathematical DSP Engine**: Real Radix-2 FFT, Welch PSD, Butterworth IIR (`lowpass` / `highpass` / `bandpass` / `notch`), Savitzky-Golay, Hilbert analytic envelope & envelope spectrum, Haar DWT (`D1`, `D2`, `A2`), Teager-Kaiser Energy Operator (TKEO), Hjorth parameters, Isolation Forest, Mahalanobis distance, AutoEncoder MSE, CUSUM/EWMA control charts, and multi-class classifiers (`1D-CNN`, `Random Forest`, `k-NN`, `LDA`, `Linear SVM`).
-- **Wide-Row & Tall-Column CSV Parser**: Automatically detects labeled window datasets (e.g., `t_0..t_186, label_id, label_name` with 5 MIT-BIH ECG classes) as well as continuous single/multi-column waveform logs, supporting stratified model calibration.
-- **Hardware & Firmware Interop**: Browser-native Web Serial UART streaming (`src/lib/webSerialClient.ts`), real TCP Modbus holding-register polling, and standalone ESP32 / ESP32-S3 C++ project `.zip` export (`jszip`).
+- **Zero-Mock Real Signal Execution**: Enforces genuine input streams (Web Serial UART, live Modbus TCP FC `0x03`, HTTP/MQTT push, CSV replay, or explicit `sine_synth` block)—returning HTTP `422 NO_LIVE_SIGNAL` / `MISSING_TRAINING_DATA` when unconfigured, with in-flight request and stale-project guards during live streaming.
+- **66-Block Mathematical DSP Engine**: Real Radix-2 FFT, Welch PSD, Butterworth IIR (`lowpass` / `highpass` / `bandpass` / `notch`), Savitzky-Golay, Hilbert analytic envelope & envelope spectrum, Haar DWT (`D1`, `D2`, `A2`), Teager-Kaiser Energy Operator (TKEO), Hjorth parameters, Isolation Forest, Mahalanobis distance, AutoEncoder MSE, CUSUM/EWMA control charts, stateful Hysteresis Gate, and multi-class classifiers (`1D-CNN`, `Random Forest`, `k-NN`, `LDA`, `Linear SVM`) with sorted top-class probability cards.
+- **RFC-4180 Wide-Row & Tall-Column CSV Parser**: Quote-aware and empty-delimiter-safe parser that detects labeled window datasets (e.g., `t_0..t_186, label_id, label_name` with 5 MIT-BIH ECG classes) as well as multi-column continuous waveform logs, automatically updating project `classes` (`trainedClasses`) from stratified CSV calibration.
+- **Hardware & Firmware Interop**: Bounded-buffer browser Web Serial UART streaming (`src/lib/webSerialClient.ts`), real TCP Modbus holding-register polling, and standalone ESP32 / ESP32-S3 C++ project `.zip` export (`src/utils/cppExporter.ts`) matching TypeScript FFT DC/Nyquist scaling and Schmitt-trigger hysteresis latches.
 
 ---
 
@@ -125,33 +125,34 @@ flowchart LR
 │   ├── components/
 │   │   ├── AppShell.tsx            # Top bar, 5-view navigation rail & settings modal
 │   │   ├── AuthGate.tsx            # Registration & sign-in workspace provisioning gate
-│   │   ├── CustomFlowNode.tsx      # Category-icon canvas nodes & auto-scaled sparklines
+│   │   ├── CustomFlowNode.tsx      # Category-icon canvas nodes, sorted class bars & sparklines
 │   │   ├── DataSourcesView.tsx     # Protocol grid, TCP/HTTP link prober & CSV preview
 │   │   ├── DeploymentView.tsx      # Dual-mode HTTP/MQTT API & ESP32 C++ firmware export
 │   │   ├── ExperimentView.tsx      # @xyflow/react DAG canvas, 2-tab inspector & log dock
-│   │   ├── ProjectsView.tsx        # 20-preset project catalog, search, filter & import/export
+│   │   ├── ProjectsView.tsx        # 20-preset project catalog, 8-domain filters & JSON import/export
 │   │   ├── SparklinePreview.tsx    # Project card summary & baseline telemetry sparkline
-│   │   └── TelemetryView.tsx       # KPI cards, throughput/latency/anomaly charts & log filter
+│   │   └── TelemetryView.tsx       # Inference KPI cards, latency/anomaly charts & log filter
 │   ├── db/
 │   │   ├── drizzle.config.ts       # Drizzle Kit PostgreSQL configuration
 │   │   ├── index.ts                # Dual PostgreSQL / SQLite connection & schema bootstrap
-│   │   ├── repository.ts           # Typed CRUD, telemetry aggregation & preset sync
+│   │   ├── repository.ts           # Typed CRUD, inference telemetry aggregation & preset sync
 │   │   ├── schema.ts               # PostgreSQL Drizzle schema (sf_users, sf_projects, etc.)
 │   │   └── schema.sqlite.ts        # Local SQLite fallback schema
 │   ├── lib/
-│   │   ├── apiClient.ts            # Authenticated fetch wrapper (cookies + Bearer fallback)
-│   │   └── webSerialClient.ts      # Web Serial API UART stream reader & packetizer
+│   │   ├── apiClient.ts            # Authenticated fetch wrapper (cookies, CSRF header & Bearer)
+│   │   └── webSerialClient.ts      # Bounded Web Serial API UART stream reader & packetizer
 │   ├── server/
-│   │   └── auth.ts                 # Password scrypt, JWT-style HMAC tokens & AES-256-GCM
+│   │   └── auth.ts                 # Password scrypt, HMAC session tokens & AES-256-GCM
 │   ├── shared/
 │   │   ├── blockCatalog.ts         # 66 DSP/ML block definitions across 8 categories
 │   │   ├── dspEngine.ts            # Pure TS DSP math, feature extraction & model trainer
-│   │   └── presetProjects.ts       # 20 preset domain graphs & 8 initial data sources
+│   │   └── presetProjects.ts       # 20 preset domain graphs, 8 data sources & dynamic DAG builder
 │   ├── types/
 │   │   └── signalflow.ts           # Shared TypeScript domain interfaces
 │   ├── utils/
-│   │   └── csvParser.ts            # Wide-row labeled window & tall-column CSV parser
-│   ├── App.tsx                     # Root state orchestration, streaming & view routing
+│   │   ├── cppExporter.ts          # ESP32 / ESP32-S3 C++ DSP inference & .zip firmware generator
+│   │   └── csvParser.ts            # RFC-4180 wide-row labeled window & tall-column CSV parser
+│   ├── App.tsx                     # Root state orchestration, streaming guards & view routing
 │   ├── index.css                   # Tailwind CSS v4 & @xyflow/react theme overrides
 │   └── main.tsx                    # React 19 entry point
 ├── .env.example                    # Environment variable template
