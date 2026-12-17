@@ -63,7 +63,10 @@ function makeStandardGraph(opts: {
   sourceSub: string;
   sourceParams?: Record<string, string | number>;
   prepBlock: BlockTypeId;
+  prepSubtitle?: string;
+  prepParams?: Record<string, string | number>;
   dspBlock: BlockTypeId;
+  dspParams?: Record<string, string | number>;
   anomalyBlock: BlockTypeId;
   classifierBlock: BlockTypeId;
   sinkBlock?: BlockTypeId;
@@ -73,6 +76,15 @@ function makeStandardGraph(opts: {
   windowFn: WindowFunction;
 }): { nodes: SignalFlowNode[]; edges: SignalFlowEdge[] } {
   const sinkId = opts.sinkBlock ?? 'live_scope';
+  const isSpectralWindowDsp =
+    opts.dspBlock === 'fft_radix2' || opts.dspBlock === 'window_hanning';
+  const dspSubtitle = isSpectralWindowDsp
+    ? `Window: ${opts.windowFn} | Bins: ${opts.fftBins}`
+    : undefined;
+  const dspExtraParams = isSpectralWindowDsp
+    ? { windowFn: opts.windowFn, fftBins: opts.fftBins, ...opts.dspParams }
+    : opts.dspParams;
+
   const nodes: SignalFlowNode[] = [
     makeNode('n-src', opts.sourceBlock, 30, 155, opts.sourceTitle, opts.sourceSub, opts.sourceParams),
     makeNode(
@@ -84,15 +96,15 @@ function makeStandardGraph(opts: {
       `Size: ${opts.windowSize} | Hop: ${opts.hopSize}`,
       { windowSize: opts.windowSize, hopSize: opts.hopSize }
     ),
-    makeNode('n-prep', opts.prepBlock, 250, 155),
+    makeNode('n-prep', opts.prepBlock, 250, 155, undefined, opts.prepSubtitle, opts.prepParams),
     makeNode(
       'n-dsp',
       opts.dspBlock,
       260,
       275,
       undefined,
-      `Window: ${opts.windowFn} | Bins: ${opts.fftBins}`,
-      { windowFn: opts.windowFn, fftBins: opts.fftBins }
+      dspSubtitle,
+      dspExtraParams
     ),
     makeNode('n-anom', opts.anomalyBlock, 525, 50),
     makeNode('n-cls', opts.classifierBlock, 530, 245),
@@ -346,7 +358,7 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
       sourceBlock: 'opc_ua',
       sourceTitle: 'OPC-UA Nacelle',
       sourceSub: 'Gearbox Accel',
-      prepBlock: 'zscore_scaler',
+      prepBlock: 'dc_remove',
       dspBlock: 'cepstrum_real',
       anomalyBlock: 'mahalanobis_dist',
       classifierBlock: 'cnn_1d',
@@ -413,7 +425,10 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
       sourceTitle: 'PPG Optical Serial',
       sourceSub: 'MAX30102 (250 Hz)',
       prepBlock: 'butter_bandpass',
+      prepSubtitle: 'Passband: 1–15 Hz',
+      prepParams: { lowHz: 1, highHz: 15, order: 2 },
       dspBlock: 'autocorr_lag',
+      dspParams: { maxLag: 128 },
       anomalyBlock: 'zscore_anomaly',
       classifierBlock: 'lda_classifier',
       windowSize: 256,
@@ -494,7 +509,7 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
     status: 'ESP32-S3 Ready',
     domain: 'Thermal & Process',
     sourceLabel: 'Modbus TCP',
-    modelArch: 'Detrend + CUSUM + EWMA Gate',
+    modelArch: 'Moving Avg + CUSUM + Hysteresis Gate',
     sparklineKind: 'current',
     sampleRateHz: 100,
     windowSize: 128,
@@ -511,7 +526,7 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
       sourceBlock: 'modbus_tcp',
       sourceTitle: 'BMS CAN/Modbus',
       sourceSub: 'Cell Temp (100 Hz)',
-      prepBlock: 'detrend_linear',
+      prepBlock: 'moving_avg',
       dspBlock: 'rms_energy',
       anomalyBlock: 'cusum_drift',
       classifierBlock: 'lda_classifier',
@@ -613,6 +628,7 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
       sourceSub: 'Diff Pressure (250 Hz)',
       prepBlock: 'moving_avg',
       dspBlock: 'band_energy_ratio',
+      dspParams: { splitHz: 60 },
       anomalyBlock: 'ewma_control',
       classifierBlock: 'random_forest',
       windowSize: 256,
@@ -644,7 +660,7 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
       sourceBlock: 'http_ingest',
       sourceTitle: 'PQ Meter Webhook',
       sourceSub: 'POST /ingest/pq',
-      prepBlock: 'minmax_scaler',
+      prepBlock: 'dc_remove',
       dspBlock: 'rms_energy',
       anomalyBlock: 'zscore_anomaly',
       classifierBlock: 'cnn_1d',
@@ -776,7 +792,7 @@ export const TWENTY_PRESET_PROJECTS: PresetProjectSeed[] = [
       sourceBlock: 'http_ingest',
       sourceTitle: 'PDU Telemetry In',
       sourceSub: 'POST /ingest/pdu',
-      prepBlock: 'zscore_scaler',
+      prepBlock: 'dc_remove',
       dspBlock: 'stft_spectrogram',
       anomalyBlock: 'ewma_control',
       classifierBlock: 'lda_classifier',

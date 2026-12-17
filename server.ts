@@ -12,6 +12,7 @@ import {
   createUserConnection,
   createUserProject,
   createUserWithSeedData,
+  deleteUserAccount,
   deleteUserConnection,
   deleteUserProject,
   findUserByEmail,
@@ -24,6 +25,8 @@ import {
   getUserProjectById,
   getUserProjects,
   insertTelemetryLog,
+  resetUserWorkspace,
+  runOneTimeAccountWorkspaceReset,
   syncEcgPresetToCsvDataset,
   updateDeploymentForProject,
   updateUserConnection,
@@ -194,6 +197,7 @@ async function readModbusTcpRegisters(opts: {
 async function startServer() {
   try {
     await ensureDatabaseReady();
+    await runOneTimeAccountWorkspaceReset('reset_accounts_presets_v2');
     await syncEcgPresetToCsvDataset();
   } catch (err) {
     console.error('Database initialization warning:', err);
@@ -326,6 +330,42 @@ async function startServer() {
     } catch (error) {
       console.error('Settings error:', error);
       res.status(500).json({ error: 'Failed to update settings' });
+    }
+  });
+
+  app.post('/api/auth/reset-workspace', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      for (const [pid, frame] of liveFrameStore.entries()) {
+        void frame;
+        const proj = await getUserProjectById(uid, pid);
+        if (proj) liveFrameStore.delete(pid);
+      }
+      const user = await resetUserWorkspace(uid);
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ ok: true, user });
+    } catch (error) {
+      console.error('Reset workspace error:', error);
+      res.status(500).json({ error: 'Failed to reset workspace' });
+    }
+  });
+
+  app.delete('/api/auth/account', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const deleted = await deleteUserAccount(uid);
+      clearSessionCookie(req, res);
+      if (!deleted) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Delete account error:', error);
+      res.status(500).json({ error: 'Failed to delete account' });
     }
   });
 

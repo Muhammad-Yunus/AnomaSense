@@ -89,13 +89,16 @@ export function fftComplex(
 export function computeRealFFT(
   signal: number[],
   sampleRateHz: number,
-  windowFn: WindowFunction = 'Hanning'
+  windowFn: WindowFunction = 'Hanning',
+  fftBinsTarget?: number
 ): { freqHz: number; magnitude: number }[] {
-  const N = nextPowerOf2(Math.min(256, Math.max(64, signal.length)));
-  const sliced = signal.slice(0, N);
-  while (sliced.length < N) sliced.push(0);
-  const windowed = applyWindow(sliced, windowFn);
-  const { real, imag } = fftComplex(windowed);
+  const M = Math.min(512, Math.max(16, signal.length));
+  const minBinsN = fftBinsTarget && fftBinsTarget >= 32 ? fftBinsTarget * 2 : 64;
+  const N = nextPowerOf2(Math.min(512, Math.max(64, M, minBinsN)));
+  const windowed = applyWindow(signal.slice(0, M), windowFn);
+  const padded = [...windowed];
+  while (padded.length < N) padded.push(0);
+  const { real, imag } = fftComplex(padded);
 
   const halfBins = N / 2;
   const freqRes = sampleRateHz / N;
@@ -103,7 +106,8 @@ export function computeRealFFT(
   const bins: { freqHz: number; magnitude: number }[] = [];
 
   for (let k = 0; k <= halfBins; k++) {
-    const rawMag = (2 * Math.hypot(real[k], imag[k])) / (N * coherentGain);
+    const scale = k === 0 || k === halfBins ? 1 : 2;
+    const rawMag = (scale * Math.hypot(real[k], imag[k])) / (M * coherentGain);
     bins.push({
       freqHz: Number((k * freqRes).toFixed(1)),
       magnitude: Number(rawMag.toFixed(4)),
@@ -399,25 +403,48 @@ export function computeAutocorrelation(
     const d = x[i] - mean;
     denom += d * d;
   }
-  if (denom < 1e-9) return { peak: 0, lag: 0 };
+  if (denom < 1e-12) return { peak: 0, lag: 0 };
 
   const limit = Math.min(Math.floor(n / 2), Math.max(4, Math.round(maxLag)));
-  let bestVal = -1;
-  let bestLag = 2;
-  for (let lag = 2; lag <= limit; lag++) {
+  const acf: number[] = new Array(limit + 1).fill(0);
+  acf[0] = 1;
+  for (let lag = 1; lag <= limit; lag++) {
     let num = 0;
+    let eLeft = 0;
+    let eRight = 0;
     for (let i = 0; i < n - lag; i++) {
-      num += (x[i] - mean) * (x[i + lag] - mean);
+      const a = x[i] - mean;
+      const b = x[i + lag] - mean;
+      num += a * b;
+      eLeft += a * a;
+      eRight += b * b;
     }
-    const r = num / denom;
-    if (r > bestVal) {
-      bestVal = r;
+    const localDenom = Math.sqrt(eLeft * eRight);
+    acf[lag] = localDenom > 1e-12 ? num / localDenom : 0;
+  }
+
+  // Skip the zero-lag main lobe by finding the first trough or negative crossing
+  let searchStart = 2;
+  let passedMainLobe = false;
+  for (let lag = 2; lag <= limit; lag++) {
+    if (acf[lag] <= 0 || acf[lag] > acf[lag - 1]) {
+      searchStart = lag;
+      passedMainLobe = true;
+      break;
+    }
+  }
+
+  let bestVal = 0;
+  let bestLag = passedMainLobe ? searchStart : 2;
+  for (let lag = searchStart; lag <= limit; lag++) {
+    if (acf[lag] > bestVal) {
+      bestVal = acf[lag];
       bestLag = lag;
     }
   }
   return {
-    peak: Number(Math.max(0, bestVal).toFixed(4)),
-    lag: bestLag,
+    peak: Number(Math.max(0, Math.min(1, bestVal)).toFixed(4)),
+    lag: bestVal > 0 ? bestLag : 0,
   };
 }
 
@@ -467,6 +494,9 @@ export interface FeatureExtractionOptions {
   useWelch?: boolean;
   welchSegments?: number;
   welchOverlap?: number;
+  fftBins?: number;
+  envBandLowHz?: number;
+  envBandHighHz?: number;
 }
 
 export function extractSignalFeatures(
@@ -548,16 +578,16 @@ export function extractSignalFeatures(
   // Spectral Features from Radix-2 FFT or Welch Averaged Periodogram
   const fftBins = opts.useWelch
     ? computeWelchPSD(x, sampleRateHz, windowFn, opts.welchSegments ?? 3, opts.welchOverlap ?? 0.5)
-    : computeRealFFT(x, sampleRateHz, windowFn);
+    : computeRealFFT(x, sampleRateHz, windowFn, opts.fftBins);
 
   const powerBins = fftBins.slice(1).map((b) => ({
     freqHz: b.freqHz,
-    power: b.magnitude * b.magnitude + 1e-9,
+    power: b.magnitude * b.magnitude + 1e-18,
     mag: b.magnitude,
   }));
 
   const totalPower = Math.max(
-    1e-9,
+    1e-18,
     powerBins.reduce((acc, b) => acc + b.power, 0)
   );
 
@@ -589,7 +619,7 @@ export function extractSignalFeatures(
   for (const b of powerBins) {
     bwSum += Math.pow(b.freqHz - spectralCentroidHz, 2) * b.power;
     const p = b.power / totalPower;
-    if (p > 1e-12) entropy -= p * Math.log2(p);
+    if (p > 1e-15) entropy -= p * Math.log2(p);
     cumPower += b.power;
     if (!rolloffFound && cumPower >= rolloffTarget * totalPower) {
       spectralRolloffHz = b.freqHz;
@@ -601,12 +631,12 @@ export function extractSignalFeatures(
   const normEntropy = entropy / Math.max(1, Math.log2(Math.max(2, powerBins.length)));
   const geomMean = Math.exp(logPowerSum / Math.max(1, powerBins.length));
   const arithMean = totalPower / Math.max(1, powerBins.length);
-  const spectralFlatness = Math.min(1, geomMean / Math.max(1e-9, arithMean));
+  const spectralFlatness = Math.min(1, geomMean / Math.max(1e-18, arithMean));
   const highFreqEnergyRatio = hfPower / totalPower;
 
   // Total Harmonic Distortion (H2..H_N relative to fundamental peak)
-  const thdBaseFreq =
-    opts.thdFundamentalHz && opts.thdFundamentalHz > 0 ? opts.thdFundamentalHz : peakFreqHz;
+  const explicitFund = opts.thdFundamentalHz && opts.thdFundamentalHz > 0;
+  const thdBaseFreq = explicitFund ? opts.thdFundamentalHz! : peakFreqHz;
   const maxHarm = Math.max(2, Math.min(9, Math.round(opts.thdHarmonics ?? 5)));
   const findNearestBin = (hz: number) => {
     let best = powerBins[0];
@@ -621,20 +651,37 @@ export function extractSignalFeatures(
     return best;
   };
   const fundBin = thdBaseFreq > 2 ? findNearestBin(thdBaseFreq) : undefined;
-  const fundAmp = Math.max(peakAmp, fundBin?.mag ?? 0);
+  const fundAmp = explicitFund && fundBin ? fundBin.mag : Math.max(peakAmp, fundBin?.mag ?? 0);
   let harmSq = 0;
   if (thdBaseFreq > 3) {
     for (let h = 2; h <= maxHarm; h++) {
       const targetHz = thdBaseFreq * h;
       if (targetHz >= sampleRateHz / 2) break;
       const nearest = findNearestBin(targetHz);
-      if (nearest) harmSq += nearest.mag * nearest.mag;
+      if (nearest && nearest !== fundBin) harmSq += nearest.mag * nearest.mag;
     }
   }
   const thdPct = fundAmp > 1e-6 ? (Math.sqrt(harmSq) / fundAmp) * 100 : 0;
 
-  // Time-Frequency & Wavelet features
-  const envelopeSignal = computeHilbertEnvelope(x);
+  // Time-Frequency & Wavelet features (apply carrier bandpass if envelope_spectrum block configures bandLowHz/bandHighHz)
+  let envInput = x;
+  if (
+    opts.envBandLowHz !== undefined &&
+    opts.envBandHighHz !== undefined &&
+    opts.envBandHighHz > opts.envBandLowHz + 5 &&
+    opts.envBandLowHz < sampleRateHz * 0.43
+  ) {
+    const hiHz = Math.min(opts.envBandHighHz, sampleRateHz * 0.45);
+    if (hiHz > opts.envBandLowHz + 2) {
+      envInput = biquadButterworth(
+        biquadButterworth(x, sampleRateHz, Math.max(2, opts.envBandLowHz), 'highpass'),
+        sampleRateHz,
+        hiHz,
+        'lowpass'
+      );
+    }
+  }
+  const envelopeSignal = computeHilbertEnvelope(envInput);
   const envelopeSpectrumBins = computeRealFFT(
     removeDcOffset(envelopeSignal),
     sampleRateHz,
@@ -860,14 +907,17 @@ function preprocessSignalStage(
       case 'butter_highpass':
         working = biquadButterworth(working, effSampleRateHz, Number(p.cutoffHz ?? 12), 'highpass');
         break;
-      case 'butter_bandpass':
+      case 'butter_bandpass': {
+        const rawLo = Math.max(1, Number(p.lowHz ?? 10));
+        const rawHi = Math.max(rawLo + 2, Number(p.highHz ?? 210));
         working = biquadButterworth(
-          biquadButterworth(working, effSampleRateHz, Number(p.lowHz ?? 10), 'highpass'),
+          biquadButterworth(working, effSampleRateHz, rawLo, 'highpass'),
           effSampleRateHz,
-          Number(p.highHz ?? 210),
+          rawHi,
           'lowpass'
         );
         break;
+      }
       case 'notch_50_60':
         working = iirNotchFilter(
           working,
@@ -924,6 +974,9 @@ function preprocessSignalStage(
         ) {
           windowFn = p.windowFn;
         }
+        if (id === 'fft_radix2' && typeof p.fftBins === 'number' && Number.isFinite(p.fftBins)) {
+          featureOpts.fftBins = Math.max(32, Math.min(256, Math.round(p.fftBins)));
+        }
         break;
       case 'psd_welch':
         featureOpts.useWelch = true;
@@ -948,6 +1001,12 @@ function preprocessSignalStage(
         break;
       case 'cepstrum_real':
         featureOpts.quefrencyBins = Number(p.quefrencyBins ?? 32);
+        break;
+      case 'envelope_spectrum':
+        if (p.bandLowHz !== undefined && p.bandHighHz !== undefined) {
+          featureOpts.envBandLowHz = Number(p.bandLowHz);
+          featureOpts.envBandHighHz = Number(p.bandHighHz);
+        }
         break;
       case 'stft_spectrogram':
         featureOpts.stftSubWin = Number(p.subWin ?? 64);
@@ -1016,10 +1075,17 @@ export function executePipelineGraph(params: {
     } else if (id === 'zscore_anomaly') {
       const thresh = Math.max(1.5, Number(p.thresholdSigma ?? 3.5));
       const maxAbsZ = zVec.reduce((m, z) => Math.max(m, Math.abs(z)), 0);
-      const madApprox = maxAbsZ * 0.6745;
-      const s = 1 / (1 + Math.exp(-(madApprox - thresh * 0.62) * 1.8));
+      // Sample-domain Iglewicz-Hoaglin Modified Z-Score over working signal
+      const sorted = [...working].sort((a, b) => a - b);
+      const med = sorted[Math.floor(sorted.length / 2)] ?? 0;
+      const absDevs = working.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+      const mad = absDevs[Math.floor(absDevs.length / 2)] ?? 0;
+      const peakDev = absDevs[absDevs.length - 1] ?? 0;
+      const sampleModZ = mad > 1e-6 ? (0.6745 * peakDev) / mad : maxAbsZ;
+      const modZ = Math.max(maxAbsZ, sampleModZ * 0.65);
+      const s = 1 / (1 + Math.exp(-(modZ - thresh * 0.85) * 1.6));
       detectorScores.push(s);
-      blockOutputs[node.id] = { score: Number(s.toFixed(3)), modZ: Number(madApprox.toFixed(2)) };
+      blockOutputs[node.id] = { score: Number(s.toFixed(3)), modZ: Number(modZ.toFixed(2)) };
     } else if (id === 'mahalanobis_dist') {
       const chiLimit = Math.max(1, Number(p.chiSquareLimit ?? 3.0));
       const s = 1 / (1 + Math.exp(-(mahalanobis - chiLimit * 0.55) * 1.7));
@@ -1036,7 +1102,9 @@ export function executePipelineGraph(params: {
         const dev = Math.abs(subRms - means[0]) / Math.max(0.08, stds[0]);
         zEwma = lam * dev + (1 - lam) * zEwma;
       }
-      const s = 1 / (1 + Math.exp(-(zEwma - ucl * 0.45) * 1.8));
+      // Exact Montgomery asymptotic EWMA control limit: L * sqrt(lambda / (2 - lambda))
+      const uclLimit = ucl * Math.sqrt(lam / (2 - lam));
+      const s = 1 / (1 + Math.exp(-(zEwma - uclLimit) * 2.1));
       detectorScores.push(s);
       blockOutputs[node.id] = { score: Number(s.toFixed(3)), ewmaZ: Number(zEwma.toFixed(2)) };
     } else if (id === 'cusum_drift') {
@@ -1053,7 +1121,7 @@ export function executePipelineGraph(params: {
         sNeg = Math.max(0, sNeg - z - slackK);
       }
       const cusumStat = Math.max(sPos, sNeg);
-      const s = 1 / (1 + Math.exp(-(cusumStat - decH * 0.65) * 1.2));
+      const s = 1 / (1 + Math.exp(-(cusumStat - decH) * 1.1));
       detectorScores.push(s);
       blockOutputs[node.id] = { score: Number(s.toFixed(3)), cusum: Number(cusumStat.toFixed(2)) };
     } else if (id === 'lof_detector') {
@@ -1064,20 +1132,22 @@ export function executePipelineGraph(params: {
       detectorScores.push(s);
       blockOutputs[node.id] = { score: Number(s.toFixed(3)), lof: Number(lofRatio.toFixed(2)) };
     } else if (id === 'ocsvm_rbf') {
+      const nu = Math.max(0.01, Math.min(0.5, Number(p.nu ?? 0.05)));
       const gamma = Math.max(0.05, Number(p.gamma ?? 0.4));
       const rbfSim = Math.exp((-gamma * sqDist) / fVec.length);
-      const s = 1 - rbfSim;
+      const marginShift = (0.05 - nu) * 0.4;
+      const s = Math.max(0, Math.min(1, 1 - rbfSim - marginShift));
       detectorScores.push(s);
       blockOutputs[node.id] = { score: Number(s.toFixed(3)), rbfSim: Number(rbfSim.toFixed(2)) };
     } else if (id === 'autoencoder_mse') {
       const latentDim = Math.max(1, Math.min(7, Math.round(Number(p.latentDim ?? 4))));
-      const mseThresh = Math.max(0.1, Number(p.mseThreshold ?? 0.35));
+      const mseThresh = Math.max(0.05, Number(p.mseThreshold ?? 0.35));
       // Residual subspace reconstruction error over higher-order feature modes beyond latentDim
       const residualSq =
         zVec.slice(latentDim).reduce((acc, z) => acc + z * z, 0) /
         Math.max(1, zVec.length - latentDim);
       const reconMse = 0.65 * residualSq + 0.35 * (sqDist / zVec.length);
-      const s = 1 / (1 + Math.exp(-(reconMse - mseThresh * 4.5) * 1.3));
+      const s = 1 / (1 + Math.exp(-(reconMse - mseThresh * 2.5) * 1.4));
       detectorScores.push(s);
       blockOutputs[node.id] = { score: Number(s.toFixed(3)), mse: Number(reconMse.toFixed(2)) };
     }
@@ -1093,13 +1163,16 @@ export function executePipelineGraph(params: {
   let threshold = params.thresholdOverride ?? model?.anomalyThreshold ?? 0.65;
   let isAnomaly = anomalyScore >= threshold;
 
-  // Apply Hysteresis Schmitt-trigger gate if present in graph
+  // Apply stateful Hysteresis Schmitt-trigger gate if present in graph
   const hystNode = ordered.find((n) => n.data.blockId === 'hysteresis_gate');
   if (hystNode) {
     const highT = Number(hystNode.data.params?.highThresh ?? threshold);
-    const lowT = Number(hystNode.data.params?.lowThresh ?? Math.max(0.1, highT - 0.2));
-    const prevWasAnomaly = (prevHistory[prevHistory.length - 1] ?? 0) >= highT;
-    isAnomaly = prevWasAnomaly ? anomalyScore >= lowT : anomalyScore >= highT;
+    const lowT = Math.min(highT, Number(hystNode.data.params?.lowThresh ?? Math.max(0.1, highT - 0.2)));
+    let latched = false;
+    for (const hScore of prevHistory) {
+      latched = latched ? hScore >= lowT : hScore >= highT;
+    }
+    isAnomaly = latched ? anomalyScore >= lowT : anomalyScore >= highT;
     threshold = highT;
     blockOutputs[hystNode.id] = {
       state: isAnomaly ? 'LATCHED' : 'CLEAR',
@@ -1157,21 +1230,27 @@ export function executePipelineGraph(params: {
   let logits: number[];
 
   if (classifierNode?.data.blockId === 'random_forest') {
+    const trees = Math.max(8, Math.min(256, Math.round(Number(classifierNode.data.params?.trees ?? 64))));
+    const maxDepth = Math.max(2, Math.min(16, Math.round(Number(classifierNode.data.params?.maxDepth ?? 8))));
+    const mtry = Math.max(2, Math.min(fVec.length, Math.round(Math.sqrt(fVec.length) + maxDepth * 0.25)));
     const votes = new Array<number>(classes.length).fill(0);
-    const trees = Math.max(8, Number(classifierNode.data.params?.trees ?? 64));
-    for (let i = 0; i < fVec.length; i++) {
+    for (let t = 0; t < trees; t++) {
       let bestC = 0;
-      let bestZ = Infinity;
+      let bestTreeDist = Infinity;
       for (let ci = 0; ci < classes.length; ci++) {
-        const z = Math.abs(fVec[i] - centroids[ci][i]) / Math.max(0.1, stds[i]);
-        if (z < bestZ) {
-          bestZ = z;
+        let subDist = 0;
+        for (let step = 0; step < mtry; step++) {
+          const fi = (t * 3 + step * 5) % fVec.length;
+          subDist += Math.abs(fVec[fi] - centroids[ci][fi]) / Math.max(0.1, stds[fi]);
+        }
+        if (subDist < bestTreeDist) {
+          bestTreeDist = subDist;
           bestC = ci;
         }
       }
       votes[bestC]++;
     }
-    logits = votes.map((v) => (v / fVec.length) * 4.2);
+    logits = votes.map((v) => (v / trees) * 4.5);
     blockOutputs[classifierNode.id] = { trees, topVotes: Math.max(...votes) };
   } else if (classifierNode?.data.blockId === 'knn_classifier') {
     const kParam = Math.max(1, Number(classifierNode.data.params?.k ?? 5));
@@ -1192,19 +1271,21 @@ export function executePipelineGraph(params: {
       }
       return score * 0.45;
     };
-    logits = centroids.map((c, ci) => (ci === normalIdx ? 0 : fisher(c) - (ci > 1 ? 0.25 : 0)));
+    logits = centroids.map((c, ci) => (ci === normalIdx ? 0 : fisher(c)));
     blockOutputs[classifierNode.id] = { shrinkage };
   } else if (classifierNode?.data.blockId === 'svm_linear') {
     const cReg = Math.max(0.1, Number(classifierNode.data.params?.cReg ?? 1.0));
-    const margin = (cent: number[], bias: number) => {
+    const margin = (cent: number[]) => {
       let dot = 0;
+      let normW2 = 0;
       for (let i = 0; i < fVec.length; i++) {
         const w = (cent[i] - means[i]) / Math.max(0.1, stds[i]);
         dot += w * zVec[i];
+        normW2 += w * w;
       }
-      return (dot / fVec.length) * Math.min(2.5, cReg + 0.8) + bias;
+      return ((dot - 0.5 * normW2) / fVec.length) * Math.min(2.5, cReg + 0.8);
     };
-    logits = centroids.map((c, ci) => margin(c, ci === normalIdx ? 0.45 : -0.35));
+    logits = centroids.map((c) => margin(c));
     blockOutputs[classifierNode.id] = { cReg };
   } else {
     const dists = centroids.map((c) => normDistTo(c));

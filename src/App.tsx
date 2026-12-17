@@ -908,6 +908,52 @@ export default function App() {
     setLiveFrame(null);
   };
 
+  const handleResetWorkspace = async () => {
+    if (!user) return;
+    if (serialSessionRef.current) {
+      await serialSessionRef.current.disconnect().catch(() => {});
+      serialSessionRef.current = null;
+      setSerialConnected(false);
+    }
+    setIsRunning(false);
+    setLiveFrame(null);
+    setCsvDataset(null);
+    setCsvFilename(null);
+    csvCursorRef.current = 0;
+    const res = await apiFetch<{ ok: boolean; user: AuthUser }>('/api/auth/reset-workspace', {
+      method: 'POST',
+    });
+    const [projRes, connRes] = await Promise.all([
+      apiFetch<{ projects: ProjectItem[] }>('/api/projects'),
+      apiFetch<{ connections: DataSourceConnection[] }>('/api/connections'),
+    ]);
+    setUser(res.user);
+    setProjects(projRes.projects);
+    setConnections(connRes.connections);
+    setActiveProjectId(projRes.projects[0]?.id ?? null);
+    setTelemetryLogs([]);
+    setTelemetrySummary(EMPTY_SUMMARY);
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!user) return;
+    if (serialSessionRef.current) {
+      await serialSessionRef.current.disconnect().catch(() => {});
+      serialSessionRef.current = null;
+      setSerialConnected(false);
+    }
+    await apiFetch('/api/auth/account', { method: 'DELETE' });
+    setAuthToken(null);
+    setIsRunning(false);
+    setUser(null);
+    setProjects([]);
+    setConnections([]);
+    setDeploymentConfig(null);
+    setTelemetryLogs([]);
+    setTelemetrySummary(EMPTY_SUMMARY);
+    setLiveFrame(null);
+  };
+
   const experimentLiveStatus = useMemo(() => {
     if (serialConnected) {
       return {
@@ -1056,6 +1102,8 @@ export default function App() {
       anomalyThreshold={user.anomalyThreshold}
       onChangeThreshold={handleChangeThreshold}
       onSignOut={handleSignOut}
+      onResetWorkspace={handleResetWorkspace}
+      onDeleteAccount={handleDeleteAccount}
     >
       {activeView === 'projects' && (
         <ProjectsView

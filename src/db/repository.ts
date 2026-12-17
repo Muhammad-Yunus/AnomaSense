@@ -1,5 +1,7 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { ensureDatabaseReady, getDbDialect, getPgDb, getSqliteDb } from './index.ts';
+import { pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { sqliteTable, text as sqliteText, integer as sqliteInt } from 'drizzle-orm/sqlite-core';
 import {
   dataSources,
   deployments,
@@ -7,6 +9,16 @@ import {
   telemetryLogs,
   users,
 } from './schema.ts';
+
+const migrationsPg = pgTable('sf_migrations', {
+  id: text('id').primaryKey(),
+  appliedAt: timestamp('applied_at').defaultNow().notNull(),
+});
+
+const migrationsSqlite = sqliteTable('sf_migrations', {
+  id: sqliteText('id').primaryKey(),
+  appliedAt: sqliteInt('applied_at', { mode: 'timestamp_ms' }).notNull(),
+});
 import {
   dataSourcesSqlite,
   deploymentsSqlite,
@@ -179,6 +191,171 @@ export async function updateUserThreshold(userId: number, threshold: number): Pr
   }
 }
 
+async function seedUserWorkspaceData(userId: number): Promise<void> {
+  const now = new Date();
+  if (getDbDialect() === 'postgresql') {
+    const projRows = TWENTY_PRESET_PROJECTS.map((preset) => ({
+      userId,
+      slug: preset.slug,
+      name: preset.name,
+      status: preset.status,
+      domain: preset.domain,
+      sourceLabel: preset.sourceLabel,
+      modelArch: preset.modelArch,
+      sparklineKind: preset.sparklineKind,
+      sampleRateHz: preset.sampleRateHz,
+      windowSize: preset.windowSize,
+      hopSize: preset.hopSize,
+      fftBins: preset.fftBins,
+      windowFn: preset.windowFn,
+      classesJson: JSON.stringify(preset.classes),
+      faultDescription: preset.faultDescription,
+      modelVersion: preset.modelVersion,
+      accuracyPct: 0,
+      endpointUrl: `/api/v1/predict/${preset.slug}`,
+      mqttInputTopic: preset.mqttInputTopic,
+      mqttOutputTopic: preset.mqttOutputTopic,
+      nodesJson: JSON.stringify(preset.nodes),
+      edgesJson: JSON.stringify(preset.edges),
+      trainedModelJson: null,
+    }));
+
+    const insertedProjects = await getPgDb()
+      .insert(projects)
+      .values(projRows)
+      .returning({ id: projects.id });
+
+    const depRows = insertedProjects.map((ins, idx) => {
+      const preset = TWENTY_PRESET_PROJECTS[idx];
+      const tokenInfo = generateApiToken();
+      return {
+        projectId: ins.id,
+        userId,
+        apiMode: 'http',
+        apiTokenHash: tokenInfo.hash,
+        apiTokenPrefix: tokenInfo.prefix,
+        mqttBroker: 'mqtts://broker.plant.local:8883',
+        inputTopic: preset.mqttInputTopic,
+        outputTopic: preset.mqttOutputTopic,
+        apiRunning: preset.status === 'Deployed API',
+        mcuTarget: 'ESP32-S3',
+        quantization: 'INT8 Quantized (CMSIS / ESP-DSP)',
+        enableEspDspFft: true,
+        dspWindowing: preset.windowFn,
+      };
+    });
+    if (depRows.length > 0) {
+      await getPgDb().insert(deployments).values(depRows);
+    }
+
+    const connRows = INITIAL_CONNECTIONS_SEED.map((conn) => ({
+      userId,
+      name: conn.name,
+      protocolType: conn.protocolType,
+      category: conn.category,
+      status: conn.status,
+      endpointSummary: conn.endpointSummary,
+      chipsJson: JSON.stringify(conn.chips),
+      brokerUrl: conn.brokerUrl,
+      clientId: conn.clientId,
+      username: conn.username,
+      passwordEnc: conn.username ? encryptSecret(`${conn.clientId}_secret`) : '',
+      topicOrRegister: conn.topicOrRegister,
+      payloadParser: conn.payloadParser,
+      latencyMs: conn.latencyMs,
+      msgRate: conn.msgRate,
+      verified: conn.verified,
+      baudRate: conn.baudRate ?? null,
+      slaveId: conn.slaveId ?? null,
+    }));
+    if (connRows.length > 0) {
+      await getPgDb().insert(dataSources).values(connRows);
+    }
+    return;
+  }
+
+  const projRowsSqlite = TWENTY_PRESET_PROJECTS.map((preset) => ({
+    userId,
+    slug: preset.slug,
+    name: preset.name,
+    status: preset.status,
+    domain: preset.domain,
+    sourceLabel: preset.sourceLabel,
+    modelArch: preset.modelArch,
+    sparklineKind: preset.sparklineKind,
+    sampleRateHz: preset.sampleRateHz,
+    windowSize: preset.windowSize,
+    hopSize: preset.hopSize,
+    fftBins: preset.fftBins,
+    windowFn: preset.windowFn,
+    classesJson: JSON.stringify(preset.classes),
+    faultDescription: preset.faultDescription,
+    modelVersion: preset.modelVersion,
+    accuracyPct: 0,
+    endpointUrl: `/api/v1/predict/${preset.slug}`,
+    mqttInputTopic: preset.mqttInputTopic,
+    mqttOutputTopic: preset.mqttOutputTopic,
+    nodesJson: JSON.stringify(preset.nodes),
+    edgesJson: JSON.stringify(preset.edges),
+    trainedModelJson: null,
+    updatedAt: now,
+  }));
+
+  const insertedProjectsSqlite = await getSqliteDb()
+    .insert(projectsSqlite)
+    .values(projRowsSqlite)
+    .returning({ id: projectsSqlite.id });
+
+  const depRowsSqlite = insertedProjectsSqlite.map((ins, idx) => {
+    const preset = TWENTY_PRESET_PROJECTS[idx];
+    const tokenInfo = generateApiToken();
+    return {
+      projectId: ins.id,
+      userId,
+      apiMode: 'http',
+      apiTokenHash: tokenInfo.hash,
+      apiTokenPrefix: tokenInfo.prefix,
+      mqttBroker: 'mqtts://broker.plant.local:8883',
+      inputTopic: preset.mqttInputTopic,
+      outputTopic: preset.mqttOutputTopic,
+      apiRunning: preset.status === 'Deployed API',
+      mcuTarget: 'ESP32-S3',
+      quantization: 'INT8 Quantized (CMSIS / ESP-DSP)',
+      enableEspDspFft: true,
+      dspWindowing: preset.windowFn,
+      updatedAt: now,
+    };
+  });
+  if (depRowsSqlite.length > 0) {
+    await getSqliteDb().insert(deploymentsSqlite).values(depRowsSqlite);
+  }
+
+  const connRowsSqlite = INITIAL_CONNECTIONS_SEED.map((conn) => ({
+    userId,
+    name: conn.name,
+    protocolType: conn.protocolType,
+    category: conn.category,
+    status: conn.status,
+    endpointSummary: conn.endpointSummary,
+    chipsJson: JSON.stringify(conn.chips),
+    brokerUrl: conn.brokerUrl,
+    clientId: conn.clientId,
+    username: conn.username,
+    passwordEnc: conn.username ? encryptSecret(`${conn.clientId}_secret`) : '',
+    topicOrRegister: conn.topicOrRegister,
+    payloadParser: conn.payloadParser,
+    latencyMs: conn.latencyMs,
+    msgRate: conn.msgRate,
+    verified: conn.verified,
+    baudRate: conn.baudRate ?? null,
+    slaveId: conn.slaveId ?? null,
+    updatedAt: now,
+  }));
+  if (connRowsSqlite.length > 0) {
+    await getSqliteDb().insert(dataSourcesSqlite).values(connRowsSqlite);
+  }
+}
+
 export async function createUserWithSeedData(
   email: string,
   name: string,
@@ -222,160 +399,99 @@ export async function createUserWithSeedData(
       };
     }
 
-    // Seed 20 preset project templates honestly (untrained until real sample data is provided)
-    for (let idx = 0; idx < TWENTY_PRESET_PROJECTS.length; idx++) {
-      const preset = TWENTY_PRESET_PROJECTS[idx];
-      const tokenInfo = generateApiToken();
-
-      let projId = 0;
-      if (getDbDialect() === 'postgresql') {
-        const [ins] = await getPgDb()
-          .insert(projects)
-          .values({
-            userId: createdUser.id,
-            slug: preset.slug,
-            name: preset.name,
-            status: preset.status,
-            domain: preset.domain,
-            sourceLabel: preset.sourceLabel,
-            modelArch: preset.modelArch,
-            sparklineKind: preset.sparklineKind,
-            sampleRateHz: preset.sampleRateHz,
-            windowSize: preset.windowSize,
-            hopSize: preset.hopSize,
-            fftBins: preset.fftBins,
-            windowFn: preset.windowFn,
-            classesJson: JSON.stringify(preset.classes),
-            faultDescription: preset.faultDescription,
-            modelVersion: preset.modelVersion,
-            accuracyPct: 0,
-            endpointUrl: `/api/v1/predict/${preset.slug}`,
-            mqttInputTopic: preset.mqttInputTopic,
-            mqttOutputTopic: preset.mqttOutputTopic,
-            nodesJson: JSON.stringify(preset.nodes),
-            edgesJson: JSON.stringify(preset.edges),
-            trainedModelJson: null,
-          })
-          .returning();
-        projId = ins.id;
-        await getPgDb().insert(deployments).values({
-          projectId: projId,
-          userId: createdUser.id,
-          apiMode: 'http',
-          apiTokenHash: tokenInfo.hash,
-          apiTokenPrefix: tokenInfo.prefix,
-          mqttBroker: 'mqtts://broker.plant.local:8883',
-          inputTopic: preset.mqttInputTopic,
-          outputTopic: preset.mqttOutputTopic,
-          apiRunning: preset.status === 'Deployed API',
-          mcuTarget: 'ESP32-S3',
-          quantization: 'INT8 Quantized (CMSIS / ESP-DSP)',
-          enableEspDspFft: true,
-          dspWindowing: preset.windowFn,
-        });
-      } else {
-        const [ins] = await getSqliteDb()
-          .insert(projectsSqlite)
-          .values({
-            userId: createdUser.id,
-            slug: preset.slug,
-            name: preset.name,
-            status: preset.status,
-            domain: preset.domain,
-            sourceLabel: preset.sourceLabel,
-            modelArch: preset.modelArch,
-            sparklineKind: preset.sparklineKind,
-            sampleRateHz: preset.sampleRateHz,
-            windowSize: preset.windowSize,
-            hopSize: preset.hopSize,
-            fftBins: preset.fftBins,
-            windowFn: preset.windowFn,
-            classesJson: JSON.stringify(preset.classes),
-            faultDescription: preset.faultDescription,
-            modelVersion: preset.modelVersion,
-            accuracyPct: 0,
-            endpointUrl: `/api/v1/predict/${preset.slug}`,
-            mqttInputTopic: preset.mqttInputTopic,
-            mqttOutputTopic: preset.mqttOutputTopic,
-            nodesJson: JSON.stringify(preset.nodes),
-            edgesJson: JSON.stringify(preset.edges),
-            trainedModelJson: null,
-            updatedAt: now,
-          })
-          .returning();
-        projId = ins.id;
-        await getSqliteDb().insert(deploymentsSqlite).values({
-          projectId: projId,
-          userId: createdUser.id,
-          apiMode: 'http',
-          apiTokenHash: tokenInfo.hash,
-          apiTokenPrefix: tokenInfo.prefix,
-          mqttBroker: 'mqtts://broker.plant.local:8883',
-          inputTopic: preset.mqttInputTopic,
-          outputTopic: preset.mqttOutputTopic,
-          apiRunning: preset.status === 'Deployed API',
-          mcuTarget: 'ESP32-S3',
-          quantization: 'INT8 Quantized (CMSIS / ESP-DSP)',
-          enableEspDspFft: true,
-          dspWindowing: preset.windowFn,
-          updatedAt: now,
-        });
-      }
-    }
-
-    // Seed 8 initial Data Source connections
-    for (const conn of INITIAL_CONNECTIONS_SEED) {
-      const encryptedPwd = conn.username ? encryptSecret(`${conn.clientId}_secret`) : '';
-      if (getDbDialect() === 'postgresql') {
-        await getPgDb().insert(dataSources).values({
-          userId: createdUser.id,
-          name: conn.name,
-          protocolType: conn.protocolType,
-          category: conn.category,
-          status: conn.status,
-          endpointSummary: conn.endpointSummary,
-          chipsJson: JSON.stringify(conn.chips),
-          brokerUrl: conn.brokerUrl,
-          clientId: conn.clientId,
-          username: conn.username,
-          passwordEnc: encryptedPwd,
-          topicOrRegister: conn.topicOrRegister,
-          payloadParser: conn.payloadParser,
-          latencyMs: conn.latencyMs,
-          msgRate: conn.msgRate,
-          verified: conn.verified,
-          baudRate: conn.baudRate ?? null,
-          slaveId: conn.slaveId ?? null,
-        });
-      } else {
-        await getSqliteDb().insert(dataSourcesSqlite).values({
-          userId: createdUser.id,
-          name: conn.name,
-          protocolType: conn.protocolType,
-          category: conn.category,
-          status: conn.status,
-          endpointSummary: conn.endpointSummary,
-          chipsJson: JSON.stringify(conn.chips),
-          brokerUrl: conn.brokerUrl,
-          clientId: conn.clientId,
-          username: conn.username,
-          passwordEnc: encryptedPwd,
-          topicOrRegister: conn.topicOrRegister,
-          payloadParser: conn.payloadParser,
-          latencyMs: conn.latencyMs,
-          msgRate: conn.msgRate,
-          verified: conn.verified,
-          baudRate: conn.baudRate ?? null,
-          slaveId: conn.slaveId ?? null,
-          updatedAt: now,
-        });
-      }
-    }
-
+    await seedUserWorkspaceData(createdUser.id);
     return createdUser;
   } catch (err) {
     console.error('createUserWithSeedData error:', err);
     throw new Error('Failed to initialize user workspace in database', { cause: err });
+  }
+}
+
+export async function resetUserWorkspace(userId: number): Promise<AuthUser | null> {
+  try {
+    await ensureDatabaseReady();
+    if (getDbDialect() === 'postgresql') {
+      await getPgDb().delete(telemetryLogs).where(eq(telemetryLogs.userId, userId));
+      await getPgDb().delete(deployments).where(eq(deployments.userId, userId));
+      await getPgDb().delete(projects).where(eq(projects.userId, userId));
+      await getPgDb().delete(dataSources).where(eq(dataSources.userId, userId));
+      await getPgDb()
+        .update(users)
+        .set({ anomalyThreshold: 0.65 })
+        .where(eq(users.id, userId));
+    } else {
+      await getSqliteDb().delete(telemetryLogsSqlite).where(eq(telemetryLogsSqlite.userId, userId));
+      await getSqliteDb().delete(deploymentsSqlite).where(eq(deploymentsSqlite.userId, userId));
+      await getSqliteDb().delete(projectsSqlite).where(eq(projectsSqlite.userId, userId));
+      await getSqliteDb().delete(dataSourcesSqlite).where(eq(dataSourcesSqlite.userId, userId));
+      await getSqliteDb()
+        .update(usersSqlite)
+        .set({ anomalyThreshold: 0.65 })
+        .where(eq(usersSqlite.id, userId));
+    }
+
+    await seedUserWorkspaceData(userId);
+    return findUserById(userId);
+  } catch (err) {
+    console.error('resetUserWorkspace error:', err);
+    throw new Error('Failed to reset user workspace', { cause: err });
+  }
+}
+
+export async function deleteUserAccount(userId: number): Promise<boolean> {
+  try {
+    await ensureDatabaseReady();
+    if (getDbDialect() === 'postgresql') {
+      const deleted = await getPgDb()
+        .delete(users)
+        .where(eq(users.id, userId))
+        .returning({ id: users.id });
+      return deleted.length > 0;
+    }
+    const deleted = await getSqliteDb()
+      .delete(usersSqlite)
+      .where(eq(usersSqlite.id, userId))
+      .returning({ id: usersSqlite.id });
+    return deleted.length > 0;
+  } catch (err) {
+    console.error('deleteUserAccount error:', err);
+    throw new Error('Failed to delete account', { cause: err });
+  }
+}
+
+export async function runOneTimeAccountWorkspaceReset(migrationId: string): Promise<void> {
+  try {
+    await ensureDatabaseReady();
+    if (getDbDialect() === 'postgresql') {
+      const existing = await getPgDb()
+        .select()
+        .from(migrationsPg)
+        .where(eq(migrationsPg.id, migrationId));
+      if (existing.length > 0) return;
+
+      const allUsers = await getPgDb().select({ id: users.id }).from(users);
+      for (const u of allUsers) {
+        await resetUserWorkspace(u.id);
+      }
+      await getPgDb().insert(migrationsPg).values({ id: migrationId });
+      console.log(`[AnomaSense] One-time workspace reset '${migrationId}' applied for ${allUsers.length} account(s).`);
+      return;
+    }
+
+    const existing = await getSqliteDb()
+      .select()
+      .from(migrationsSqlite)
+      .where(eq(migrationsSqlite.id, migrationId));
+    if (existing.length > 0) return;
+
+    const allUsers = await getSqliteDb().select({ id: usersSqlite.id }).from(usersSqlite);
+    for (const u of allUsers) {
+      await resetUserWorkspace(u.id);
+    }
+    await getSqliteDb().insert(migrationsSqlite).values({ id: migrationId, appliedAt: new Date() });
+    console.log(`[AnomaSense] One-time workspace reset '${migrationId}' applied for ${allUsers.length} account(s).`);
+  } catch (err) {
+    console.error('runOneTimeAccountWorkspaceReset warning:', err);
   }
 }
 

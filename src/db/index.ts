@@ -214,6 +214,11 @@ async function ensurePgTables(pool: Pool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_sf_projects_user ON sf_projects(user_id);
     CREATE INDEX IF NOT EXISTS idx_sf_sources_user ON sf_data_sources(user_id);
     CREATE INDEX IF NOT EXISTS idx_sf_telemetry_proj ON sf_telemetry_logs(project_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS sf_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
   `);
 }
 
@@ -347,6 +352,11 @@ function ensureSqliteTables(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_sf_projects_user ON sf_projects(user_id);
     CREATE INDEX IF NOT EXISTS idx_sf_sources_user ON sf_data_sources(user_id);
     CREATE INDEX IF NOT EXISTS idx_sf_telemetry_proj ON sf_telemetry_logs(project_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS sf_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at INTEGER NOT NULL
+    );
   `);
   _sqliteInitialized = true;
 }

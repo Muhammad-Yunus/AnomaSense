@@ -59,8 +59,8 @@ export async function downloadCppLibraryZip(
 
   const lpCutHz = Number(lpNode?.data.params?.cutoffHz ?? 160);
   const hpCutHz = Number(hpNode?.data.params?.cutoffHz ?? 12);
-  const bpLowHz = Number(bpNode?.data.params?.lowHz ?? 10);
-  const bpHighHz = Number(bpNode?.data.params?.highHz ?? 210);
+  const bpLowHz = Math.max(1, Number(bpNode?.data.params?.lowHz ?? 10));
+  const bpHighHz = Math.max(bpLowHz + 2, Number(bpNode?.data.params?.highHz ?? 210));
   const notchHz = Number(notchNode?.data.params?.notchHz ?? 50);
   const notchQ = Number(notchNode?.data.params?.qFactor ?? 12);
   const maTaps = Math.max(2, Math.min(15, Math.round(Number(maNode?.data.params?.taps ?? 5))));
@@ -265,16 +265,14 @@ inline void iir_notch_filter(float* buf, int len, float notch_hz, float q_factor
 inline void moving_average_filter(float* buf, int len, int taps) {
   if (len < 2 || taps < 2) return;
   static float tmp[SF_WINDOW_SIZE];
-  int half = taps / 2;
   for (int i = 0; i < len; ++i) {
     float sum = 0.0f;
     int cnt = 0;
-    for (int k = -half; k <= half; ++k) {
-      int idx = i + k;
-      if (idx >= 0 && idx < len) {
-        sum += buf[idx];
-        ++cnt;
-      }
+    int start = i - taps + 1;
+    if (start < 0) start = 0;
+    for (int k = start; k <= i; ++k) {
+      sum += buf[k];
+      ++cnt;
     }
     tmp[i] = sum / (float)(cnt > 0 ? cnt : 1);
   }
@@ -642,13 +640,19 @@ InferenceResult run_inference(const float* raw_samples, int len) {
   float crest = res.rms > 1e-6f ? (max_abs / res.rms) : 0.0f;
 
   // Real Spectral Power, High-Frequency Ratio, Shannon Spectral Entropy & Peak Frequency
-  float total_p = 1e-9f, hf_p = 0.0f;
+  float total_p = 1e-12f, hf_p = 0.0f;
+#if SF_USE_ESP_DSP_FFT && defined(CONFIG_IDF_TARGET_ESP32S3)
+  int fft_n = 1;
+  while (fft_n < n && fft_n < 1024) fft_n <<= 1;
+  float freq_res = eff_sr / (float)fft_n;
+#else
   float freq_res = eff_sr / (float)n;
+#endif
   float peak_hz = 0.0f, peak_amp = 0.0f;
 
   for (int k = 1; k < active_bins; ++k) {
     float mag = fft_bins[k];
-    float p = mag * mag + 1e-9f;
+    float p = mag * mag + 1e-12f;
     float hz = (float)k * freq_res;
     total_p += p;
     if (hz >= SF_BAND_SPLIT_HZ) hf_p += p;
@@ -669,18 +673,17 @@ InferenceResult run_inference(const float* raw_samples, int len) {
 
   // Real Total Harmonic Distortion (H2..SF_THD_HARMONICS relative to fundamental)
   float base_hz = SF_THD_FUND_HZ > 0.0f ? SF_THD_FUND_HZ : peak_hz;
-  float fund_amp = peak_amp;
+  int f_bin = base_hz > 2.0f ? (int)roundf(base_hz / freq_res) : -1;
+  float fund_amp = (SF_THD_FUND_HZ > 0.0f && f_bin >= 1 && f_bin < active_bins)
+    ? fft_bins[f_bin]
+    : peak_amp;
   float harm_sq = 0.0f;
   if (base_hz > 3.0f) {
-    int f_bin = (int)roundf(base_hz / freq_res);
-    if (f_bin >= 1 && f_bin < active_bins && fft_bins[f_bin] > fund_amp) {
-      fund_amp = fft_bins[f_bin];
-    }
     for (int h = 2; h <= SF_THD_HARMONICS; ++h) {
       float target_hz = base_hz * (float)h;
       if (target_hz >= eff_sr * 0.5f) break;
       int h_bin = (int)roundf(target_hz / freq_res);
-      if (h_bin >= 1 && h_bin < active_bins) {
+      if (h_bin >= 1 && h_bin < active_bins && h_bin != f_bin) {
         harm_sq += fft_bins[h_bin] * fft_bins[h_bin];
       }
     }

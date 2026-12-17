@@ -6,7 +6,9 @@ import {
   Folder,
   GitFork,
   LogOut,
+  RotateCcw,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { AuthUser, NavView, ProjectItem } from '../types/signalflow';
@@ -20,6 +22,8 @@ interface AppShellProps {
   anomalyThreshold: number;
   onChangeThreshold: (val: number) => void;
   onSignOut: () => void;
+  onResetWorkspace?: () => Promise<void> | void;
+  onDeleteAccount?: () => Promise<void> | void;
   children: React.ReactNode;
 }
 
@@ -44,9 +48,13 @@ export const AppShell: React.FC<AppShellProps> = ({
   anomalyThreshold,
   onChangeThreshold,
   onSignOut,
+  onResetWorkspace,
+  onDeleteAccount,
   children,
 }) => {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<'reset' | 'delete' | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const renderBreadcrumb = () => {
     switch (activeView) {
@@ -231,30 +239,137 @@ export const AppShell: React.FC<AppShellProps> = ({
                 </p>
               </div>
 
-              <div className="pt-3 border-t border-[#EAEAEA] flex items-center justify-between">
-                <div>
-                  <p className="font-medium text-[#242424]">Session</p>
-                  <p className="text-[12px] text-[#707070]">
-                    End your authenticated server session.
-                  </p>
+              <div className="pt-3 border-t border-[#EAEAEA] space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="font-medium text-[#242424]">Session</p>
+                    <p className="text-[12px] text-[#707070]">
+                      End your authenticated server session.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setConfirmAction(null);
+                      setSettingsOpen(false);
+                      onSignOut();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-[6px] border border-[#E0E0E0] bg-white hover:bg-[#F3F3F3] text-[#242424] cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Sign Out
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSettingsOpen(false);
-                    onSignOut();
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-[6px] border border-[#E0E0E0] bg-white hover:bg-[#FDE7E9] text-[#C50F1F] cursor-pointer whitespace-nowrap"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  Sign Out
-                </button>
+
+                {onResetWorkspace && (
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#F0F0F0]">
+                    <div>
+                      <p className="font-medium text-[#242424]">Reset Workspace</p>
+                      <p className="text-[12px] text-[#707070]">
+                        Restore all 20 presets &amp; 8 connections to fresh defaults.
+                      </p>
+                    </div>
+                    {confirmAction === 'reset' ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={async () => {
+                            setActionBusy(true);
+                            try {
+                              await onResetWorkspace();
+                              setConfirmAction(null);
+                              setSettingsOpen(false);
+                            } finally {
+                              setActionBusy(false);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 text-[12px] font-medium rounded-[6px] bg-[#0078D4] text-white hover:bg-[#106EBE] cursor-pointer disabled:opacity-50"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => setConfirmAction(null)}
+                          className="px-2 py-1.5 text-[12px] rounded-[6px] border border-[#E0E0E0] text-[#616161] hover:bg-[#F3F3F3] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => setConfirmAction('reset')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-[6px] border border-[#E0E0E0] bg-white hover:bg-[#EBF3FC] text-[#0078D4] cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {onDeleteAccount && (
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-[#F0F0F0]">
+                    <div>
+                      <p className="font-medium text-[#C50F1F]">Delete Account</p>
+                      <p className="text-[12px] text-[#707070]">
+                        Permanently remove this account and all saved projects.
+                      </p>
+                    </div>
+                    {confirmAction === 'delete' ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={async () => {
+                            setActionBusy(true);
+                            try {
+                              await onDeleteAccount();
+                              setConfirmAction(null);
+                              setSettingsOpen(false);
+                            } finally {
+                              setActionBusy(false);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 text-[12px] font-medium rounded-[6px] bg-[#C50F1F] text-white hover:bg-[#A80000] cursor-pointer disabled:opacity-50"
+                        >
+                          Delete Forever
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => setConfirmAction(null)}
+                          className="px-2 py-1.5 text-[12px] rounded-[6px] border border-[#E0E0E0] text-[#616161] hover:bg-[#F3F3F3] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => setConfirmAction('delete')}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-[6px] border border-[#F3B8BE] bg-white hover:bg-[#FDE7E9] text-[#C50F1F] cursor-pointer whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
             <div className="px-5 py-3 bg-[#FAFAFA] border-t border-[#E0E0E0] flex justify-end">
               <button
                 type="button"
-                onClick={() => setSettingsOpen(false)}
+                onClick={() => {
+                  setConfirmAction(null);
+                  setSettingsOpen(false);
+                }}
                 className="px-4 py-1.5 text-[13px] font-medium rounded-[6px] bg-[#0078D4] hover:bg-[#106EBE] text-white cursor-pointer"
               >
                 Done
