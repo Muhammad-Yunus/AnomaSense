@@ -1,6 +1,9 @@
 export interface ParsedCsvDataset {
   mode: 'windows' | 'column';
   flatSamples: number[];
+  ch1Samples?: number[];
+  ch2Samples?: number[];
+  ch3Samples?: number[];
   windows: number[][];
   windowLabels: string[];
   windowLength: number;
@@ -160,34 +163,71 @@ export function parseCsvDataset(text: string): ParsedCsvDataset {
     };
   }
 
-  // Fallback: Tall column time-series format (prefer explicit signal header column if found)
+  // Fallback: Tall column time-series format (prefer explicit signal header column & preserve up to 3 channels)
   const hintedColIdx = firstIsHeader
     ? headerCols.findIndex((col) => SIGNAL_HEADER_HINT_REGEX.test(col))
     : -1;
   const flatSamples: number[] = [];
+  const ch1Samples: number[] = [];
+  const ch2Samples: number[] = [];
+  const ch3Samples: number[] = [];
+  const nonLabelColIndices = firstIsHeader
+    ? headerCols
+        .map((c, idx) => (!LABEL_HEADER_REGEX.test(c) ? idx : -1))
+        .filter((idx) => idx >= 0)
+    : [];
+
   for (const line of dataLines) {
     const parts = splitCsvRow(line, delimiter);
+    const channelCols =
+      nonLabelColIndices.length > 0
+        ? nonLabelColIndices
+            .map((idx) => Number(parts[idx]))
+            .filter((v) => Number.isFinite(v))
+        : parts
+            .filter((p) => p !== '')
+            .map((p) => Number(p))
+            .filter((v) => Number.isFinite(v));
+
+    if (channelCols.length >= 3) {
+      ch1Samples.push(channelCols[0]);
+      const primary =
+        hintedColIdx >= 0 && Number.isFinite(Number(parts[hintedColIdx]))
+          ? Number(parts[hintedColIdx])
+          : channelCols[1];
+      ch2Samples.push(primary);
+      ch3Samples.push(channelCols[2]);
+      flatSamples.push(primary);
+      continue;
+    }
+
     if (hintedColIdx >= 0 && parts[hintedColIdx] !== undefined && parts[hintedColIdx] !== '') {
       const v = Number(parts[hintedColIdx]);
       if (Number.isFinite(v)) {
         flatSamples.push(v);
+        if (channelCols.length === 2) {
+          ch1Samples.push(channelCols[0]);
+          ch2Samples.push(v);
+        }
         continue;
       }
     }
-    const numericVals = parts
-      .filter((p) => p !== '')
-      .map((p) => Number(p))
-      .filter((v) => Number.isFinite(v));
-    if (numericVals.length === 1) {
-      flatSamples.push(numericVals[0]);
-    } else if (numericVals.length > 1) {
-      flatSamples.push(numericVals[1]);
+
+    if (channelCols.length === 1) {
+      flatSamples.push(channelCols[0]);
+    } else if (channelCols.length === 2) {
+      ch1Samples.push(channelCols[0]);
+      ch2Samples.push(channelCols[1]);
+      flatSamples.push(channelCols[1]);
     }
   }
 
   return {
     mode: 'column',
     flatSamples,
+    ch1Samples: ch1Samples.length === flatSamples.length ? ch1Samples : undefined,
+    ch2Samples: ch2Samples.length === flatSamples.length ? ch2Samples : undefined,
+    ch3Samples: ch3Samples.length === flatSamples.length ? ch3Samples : undefined,
     windows: [],
     windowLabels: [],
     windowLength: 0,

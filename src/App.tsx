@@ -23,6 +23,7 @@ import {
 } from './components/TelemetryView';
 import { apiFetch, setAuthToken } from './lib/apiClient';
 import {
+  connectModbusRtuSerialStream,
   connectWebSerialStream,
   isWebSerialSupported,
   type WebSerialStreamSession,
@@ -94,9 +95,10 @@ export default function App() {
   const [csvFilename, setCsvFilename] = useState<string | null>(null);
   const csvCursorRef = useRef<number>(0);
 
-  // Live hardware Web Serial state
+  // Live hardware Web Serial / Modbus RTU RS485 state
   const serialSupported = useMemo(() => isWebSerialSupported(), []);
   const [serialConnected, setSerialConnected] = useState(false);
+  const [serialMode, setSerialMode] = useState<'web_serial' | 'modbus_rtu'>('web_serial');
   const serialSessionRef = useRef<WebSerialStreamSession | null>(null);
 
   const frameCounterRef = useRef<number>(0);
@@ -259,10 +261,15 @@ export default function App() {
     refreshActiveProjectTelemetry(activeProject.id).catch(() => {});
 
     const csvNode = activeProject.nodes.find((n) => n.data.blockId === 'csv_replay');
-    const datasetUrl =
-      typeof csvNode?.data.params?.datasetUrl === 'string'
+    const csvConnId = Number(csvNode?.data.params?.connectionId ?? 0);
+    const csvLinkedConn =
+      csvConnId > 0 ? connections.find((c) => c.id === csvConnId) : undefined;
+    const rawDatasetUrl =
+      typeof csvNode?.data.params?.datasetUrl === 'string' &&
+      csvNode.data.params.datasetUrl.trim()
         ? csvNode.data.params.datasetUrl.trim()
-        : '';
+        : csvLinkedConn?.brokerUrl?.trim() ?? '';
+    const datasetUrl = rawDatasetUrl;
     const datasetFile =
       typeof csvNode?.data.params?.datasetFile === 'string' &&
       csvNode.data.params.datasetFile.trim()
@@ -292,11 +299,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, activeProject?.id, refreshActiveProjectTelemetry]);
 
-  // Helper to get next window slice from uploaded/preset CSV dataset
+  // Helper to get next window slice from uploaded/preset CSV dataset (including multi-channel ch1/ch3 if available)
   const getNextSampleWindow = useCallback(
     (
       project: ProjectItem
-    ): { samples: number[]; groundTruthLabel?: string } | undefined => {
+    ): {
+      samples: number[];
+      groundTruthLabel?: string;
+      ch1?: number[];
+      ch3?: number[];
+    } | undefined => {
       if (!csvDataset || csvDataset.flatSamples.length < 16) return undefined;
       if (csvDataset.mode === 'windows' && csvDataset.windows.length > 0) {
         const idx = csvCursorRef.current % csvDataset.windows.length;
@@ -311,11 +323,27 @@ export default function App() {
       const hop = Math.max(16, Math.min(winSize, project.hopSize));
       const start = csvCursorRef.current;
       const slice: number[] = [];
+      const ch1Slice: number[] = [];
+      const ch3Slice: number[] = [];
+      const hasCh1 = Boolean(csvDataset.ch1Samples && csvDataset.ch1Samples.length >= 16);
+      const hasCh3 = Boolean(csvDataset.ch3Samples && csvDataset.ch3Samples.length >= 16);
+
       for (let i = 0; i < winSize; i++) {
-        slice.push(samples[(start + i) % samples.length]);
+        const pos = (start + i) % samples.length;
+        slice.push(samples[pos]);
+        if (hasCh1 && csvDataset.ch1Samples) {
+          ch1Slice.push(csvDataset.ch1Samples[pos % csvDataset.ch1Samples.length]);
+        }
+        if (hasCh3 && csvDataset.ch3Samples) {
+          ch3Slice.push(csvDataset.ch3Samples[pos % csvDataset.ch3Samples.length]);
+        }
       }
       csvCursorRef.current = (start + hop) % samples.length;
-      return { samples: slice };
+      return {
+        samples: slice,
+        ch1: ch1Slice.length >= 16 ? ch1Slice : undefined,
+        ch3: ch3Slice.length >= 16 ? ch3Slice : undefined,
+      };
     },
     [csvDataset]
   );
@@ -440,8 +468,8 @@ export default function App() {
               forceAnomaly: opts?.forceAnomaly,
               samples,
               groundTruthLabel,
-              ch1: opts?.ch1,
-              ch3: opts?.ch3,
+              ch1: opts?.ch1 ?? csvNext?.ch1,
+              ch3: opts?.ch3 ?? csvNext?.ch3,
               persistLog: true,
             }),
           }
@@ -488,73 +516,170 @@ export default function App() {
     ]
   );
 
-  const handleToggleWebSerial = useCallback(async () => {
-    if (serialSessionRef.current) {
-      await serialSessionRef.current.disconnect();
-      serialSessionRef.current = null;
-      setSerialConnected(false);
-      setIsRunning(false);
-      handleAppendLog({
-        timestamp: new Date().toTimeString().slice(0, 8),
-        level: 'INFO',
-        source: 'Web Serial',
-        message: 'Disconnected UART hardware stream.',
-        isAnomaly: false,
-      });
-      return;
-    }
-    if (!activeProject) return;
-    const serialNode = activeProject.nodes.find((n) => n.data.blockId === 'web_serial');
-    const baudRaw = Number(serialNode?.data.params?.baudRate ?? 921600);
-    const baudRate = Number.isFinite(baudRaw) && baudRaw > 0 ? baudRaw : 921600;
+  const handleToggleWebSerial = useCallback(
+    async (requestedMode?: 'web_serial' | 'modbus_rtu') => {
+      if (serialSessionRef.current) {
+        await serialSessionRef.current.disconnect();
+        serialSessionRef.current = null;
+        setSerialConnected(false);
+        setIsRunning(false);
+        handleAppendLog({
+          timestamp: new Date().toTimeString().slice(0, 8),
+          level: 'INFO',
+          source: serialMode === 'modbus_rtu' ? 'Modbus RTU' : 'Web Serial',
+          message:
+            serialMode === 'modbus_rtu'
+              ? 'Disconnected Modbus RTU (RS485) bus.'
+              : 'Disconnected UART hardware stream.',
+          isAnomaly: false,
+        });
+        return;
+      }
+      if (!activeProject) return;
 
-    try {
-      const session = await connectWebSerialStream({
-        baudRate,
-        windowSize: activeProject.windowSize,
-        hopSize: activeProject.hopSize,
-        onWindow: (samples, ch1, ch3) => {
-          void runServerFrame({ samples, ch1, ch3 });
-        },
-        onError: (msg) => {
-          setSerialConnected(false);
-          setIsRunning(false);
-          serialSessionRef.current = null;
+      const rtuNode = activeProject.nodes.find((n) => n.data.blockId === 'modbus_rtu');
+      const serialNode = activeProject.nodes.find((n) => n.data.blockId === 'web_serial');
+      const mode: 'web_serial' | 'modbus_rtu' =
+        requestedMode ?? (rtuNode && !serialNode ? 'modbus_rtu' : 'web_serial');
+
+      if (mode === 'modbus_rtu') {
+        const linkedId = Number(rtuNode?.data.params?.connectionId ?? 0);
+        const linkedConn =
+          linkedId > 0 ? connections.find((c) => c.id === linkedId) : undefined;
+        const baudRaw = Number(rtuNode?.data.params?.baudRate ?? linkedConn?.baudRate ?? 115200);
+        const baudRate = Number.isFinite(baudRaw) && baudRaw > 0 ? baudRaw : 115200;
+        const slaveId = Number(rtuNode?.data.params?.slaveId ?? linkedConn?.slaveId ?? 1);
+        const startRegister = Number(rtuNode?.data.params?.startRegister ?? 0);
+        const registerCount = Number(rtuNode?.data.params?.registerCount ?? 32);
+        const fcRaw = Number(rtuNode?.data.params?.functionCode ?? 3);
+        const functionCode: 3 | 4 = fcRaw === 4 ? 4 : 3;
+        const scale = Number(rtuNode?.data.params?.scale ?? 0.01);
+        const formatStr = String(
+          rtuNode?.data.params?.format ?? linkedConn?.payloadParser ?? 'int16'
+        );
+        const format =
+          formatStr.toLowerCase().includes('float32_le') ||
+          formatStr.toLowerCase().includes('float32 little')
+            ? 'float32_le'
+            : formatStr.toLowerCase().includes('float32')
+            ? 'float32_be'
+            : formatStr.toLowerCase().includes('uint16')
+            ? 'uint16'
+            : 'int16';
+
+        try {
+          const session = await connectModbusRtuSerialStream({
+            baudRate,
+            slaveId: Number.isFinite(slaveId) ? slaveId : 1,
+            functionCode,
+            startRegister: Number.isFinite(startRegister) ? startRegister : 0,
+            registerCount: Number.isFinite(registerCount) ? registerCount : 32,
+            scale: Number.isFinite(scale) && scale !== 0 ? scale : 0.01,
+            format,
+            pollIntervalMs: 500,
+            onWindow: (samples) => {
+              void runServerFrame({ samples });
+            },
+            onError: (msg) => {
+              setSerialConnected(false);
+              setIsRunning(false);
+              serialSessionRef.current = null;
+              handleAppendLog({
+                timestamp: new Date().toTimeString().slice(0, 8),
+                level: 'ERROR',
+                source: 'Modbus RTU',
+                message: msg,
+                isAnomaly: false,
+              });
+            },
+            onClose: () => {
+              setSerialConnected(false);
+              setIsRunning(false);
+              serialSessionRef.current = null;
+            },
+          });
+          serialSessionRef.current = session;
+          setSerialMode('modbus_rtu');
+          setSerialConnected(true);
+          setIsRunning(true);
           handleAppendLog({
             timestamp: new Date().toTimeString().slice(0, 8),
-            level: 'ERROR',
-            source: 'Web Serial',
-            message: msg,
+            level: 'INFO',
+            source: 'Modbus RTU',
+            message: `Connected ${session.portName} (Slave #${slaveId}, FC0${functionCode}, ${baudRate} bps). Polling RS485 registers...`,
             isAnomaly: false,
           });
-        },
-        onClose: () => {
-          setSerialConnected(false);
-          setIsRunning(false);
-          serialSessionRef.current = null;
-        },
-      });
-      serialSessionRef.current = session;
-      setSerialConnected(true);
-      setIsRunning(true);
-      handleAppendLog({
-        timestamp: new Date().toTimeString().slice(0, 8),
-        level: 'INFO',
-        source: 'Web Serial',
-        message: `Connected ${session.portName}. Listening for numeric/JSON UART frames...`,
-        isAnomaly: false,
-      });
-    } catch (err) {
-      handleAppendLog({
-        timestamp: new Date().toTimeString().slice(0, 8),
-        level: 'WARN',
-        source: 'Web Serial',
-        message:
-          err instanceof Error ? err.message : 'Web Serial connection cancelled.',
-        isAnomaly: false,
-      });
-    }
-  }, [activeProject, handleAppendLog, runServerFrame]);
+        } catch (err) {
+          handleAppendLog({
+            timestamp: new Date().toTimeString().slice(0, 8),
+            level: 'WARN',
+            source: 'Modbus RTU',
+            message:
+              err instanceof Error ? err.message : 'Modbus RTU RS485 connection cancelled.',
+            isAnomaly: false,
+          });
+        }
+        return;
+      }
+
+      const linkedSerialId = Number(serialNode?.data.params?.connectionId ?? 0);
+      const linkedSerialConn =
+        linkedSerialId > 0 ? connections.find((c) => c.id === linkedSerialId) : undefined;
+      const baudRaw = Number(
+        serialNode?.data.params?.baudRate ?? linkedSerialConn?.baudRate ?? 921600
+      );
+      const baudRate = Number.isFinite(baudRaw) && baudRaw > 0 ? baudRaw : 921600;
+
+      try {
+        const session = await connectWebSerialStream({
+          baudRate,
+          windowSize: activeProject.windowSize,
+          hopSize: activeProject.hopSize,
+          onWindow: (samples, ch1, ch3) => {
+            void runServerFrame({ samples, ch1, ch3 });
+          },
+          onError: (msg) => {
+            setSerialConnected(false);
+            setIsRunning(false);
+            serialSessionRef.current = null;
+            handleAppendLog({
+              timestamp: new Date().toTimeString().slice(0, 8),
+              level: 'ERROR',
+              source: 'Web Serial',
+              message: msg,
+              isAnomaly: false,
+            });
+          },
+          onClose: () => {
+            setSerialConnected(false);
+            setIsRunning(false);
+            serialSessionRef.current = null;
+          },
+        });
+        serialSessionRef.current = session;
+        setSerialMode('web_serial');
+        setSerialConnected(true);
+        setIsRunning(true);
+        handleAppendLog({
+          timestamp: new Date().toTimeString().slice(0, 8),
+          level: 'INFO',
+          source: 'Web Serial',
+          message: `Connected ${session.portName} (${baudRate} bps). Listening for numeric/JSON UART frames...`,
+          isAnomaly: false,
+        });
+      } catch (err) {
+        handleAppendLog({
+          timestamp: new Date().toTimeString().slice(0, 8),
+          level: 'WARN',
+          source: 'Web Serial',
+          message:
+            err instanceof Error ? err.message : 'Web Serial connection cancelled.',
+          isAnomaly: false,
+        });
+      }
+    },
+    [activeProject, connections, handleAppendLog, runServerFrame, serialMode]
+  );
 
   // Real-time streaming / listening loop when Canvas "Run" is active OR Telemetry DB sync is active
   useEffect(() => {
@@ -562,23 +687,135 @@ export default function App() {
 
     if (isRunning) {
       if (serialConnected) {
-        // Live UART frames drive runServerFrame directly from Web Serial reader
+        // Live UART / Modbus RTU frames drive runServerFrame directly from Web Serial reader
         return;
       }
 
       const hasCsv = Boolean(csvDataset && csvDataset.flatSamples.length >= 16);
+      const csvNode = activeProject.nodes.find((n) => n.data.blockId === 'csv_replay');
+      const csvSpeed = String(csvNode?.data.params?.speed ?? '1.0x');
+      const csvIntervalMs =
+        csvSpeed === '2.0x' ? 425 : csvSpeed === '0.5x' ? 1500 : 850;
+
       const hasSynth = hasCalibratedSignalGenerator(activeProject);
+
       const modbusNode = activeProject.nodes.find((n) => n.data.blockId === 'modbus_tcp');
+      const modbusConnId = Number(modbusNode?.data.params?.connectionId ?? 0);
+      const modbusLinkedConn =
+        modbusConnId > 0 ? connections.find((c) => c.id === modbusConnId) : undefined;
       const hasModbusHost = Boolean(
         modbusNode &&
-          typeof modbusNode.data.params?.host === 'string' &&
-          modbusNode.data.params.host.trim().length > 0
-      );
-      const hasPushListener = activeProject.nodes.some(
-        (n) => n.data.blockId === 'http_ingest' || n.data.blockId === 'mqtt_sub'
+          ((typeof modbusNode.data.params?.host === 'string' &&
+            modbusNode.data.params.host.trim().length > 0) ||
+            (modbusLinkedConn && modbusLinkedConn.brokerUrl.trim().length > 0))
       );
 
-      if (hasCsv || hasSynth || hasModbusHost) {
+      const httpNode = activeProject.nodes.find((n) => n.data.blockId === 'http_ingest');
+      const httpConnId = Number(httpNode?.data.params?.connectionId ?? 0);
+      const httpLinkedConn =
+        httpConnId > 0 ? connections.find((c) => c.id === httpConnId) : undefined;
+      const httpMethod = String(httpNode?.data.params?.method ?? 'POST').toUpperCase();
+      const httpPollUrl = String(
+        httpNode?.data.params?.pollUrl ?? httpLinkedConn?.brokerUrl ?? ''
+      ).trim();
+      const hasHttpActivePoll = Boolean(
+        httpNode && httpPollUrl.startsWith('http') && httpMethod !== 'POST'
+      );
+
+      const opcNode = activeProject.nodes.find((n) => n.data.blockId === 'opc_ua');
+      const opcEndpoint = String(opcNode?.data.params?.endpointUrl ?? '').trim();
+      const hasOpcBridge = Boolean(
+        opcNode && (opcEndpoint.startsWith('http://') || opcEndpoint.startsWith('https://'))
+      );
+
+      const mqttNode = activeProject.nodes.find((n) => n.data.blockId === 'mqtt_sub');
+
+      if (hasCsv) {
+        void runServerFrame();
+        const timer = window.setInterval(() => {
+          void runServerFrame();
+        }, csvIntervalMs);
+        return () => window.clearInterval(timer);
+      }
+
+      if (mqttNode) {
+        const targetProjectId = activeProject.id;
+        let stopped = false;
+        const mqttConnId = Number(mqttNode.data.params?.connectionId ?? 0);
+        const mqttLinkedConn =
+          mqttConnId > 0 ? connections.find((c) => c.id === mqttConnId) : undefined;
+        const brokerUrl = String(
+          mqttNode.data.params?.brokerUrl ?? mqttLinkedConn?.brokerUrl ?? ''
+        ).trim();
+        const topic = String(
+          mqttNode.data.params?.topic ??
+            mqttLinkedConn?.topicOrRegister ??
+            activeProject.mqttInputTopic
+        ).trim();
+
+        const startMqtt = async () => {
+          await flushPendingGraphSave(targetProjectId);
+          await apiFetch<{ ok: boolean; status: { connected: boolean; detail: string } }>(
+            `/api/projects/${targetProjectId}/ingest/mqtt/start`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                connectionId: mqttConnId > 0 ? mqttConnId : undefined,
+                brokerUrl: brokerUrl || undefined,
+                topic: topic || undefined,
+                threshold: user.anomalyThreshold,
+              }),
+            }
+          );
+          if (stopped) return;
+          handleAppendLog({
+            timestamp: new Date().toTimeString().slice(0, 8),
+            level: 'INFO',
+            source: 'MQTT Sub',
+            message: `Subscribed to broker (${brokerUrl}) topic '${topic}'. Waiting for live MQTT payloads...`,
+            isAnomaly: false,
+          });
+        };
+
+        startMqtt().catch((err) => {
+          if (stopped) return;
+          setIsRunning(false);
+          handleAppendLog({
+            timestamp: new Date().toTimeString().slice(0, 8),
+            level: 'WARN',
+            source: 'MQTT Sub',
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Failed to start MQTT subscriber.',
+            isAnomaly: false,
+          });
+        });
+
+        const pollLive = () => {
+          apiFetch<{ frame: LiveSignalFrame | null }>(
+            `/api/projects/${targetProjectId}/live-frame`
+          )
+            .then((res) => {
+              if (!stopped && res.frame) {
+                historyRef.current = res.frame.anomalyHistory;
+                setLiveFrame(res.frame);
+              }
+            })
+            .catch(() => {});
+          void refreshActiveProjectTelemetry(targetProjectId);
+        };
+        const timer = window.setInterval(pollLive, 1000);
+        return () => {
+          stopped = true;
+          window.clearInterval(timer);
+          void apiFetch(`/api/projects/${targetProjectId}/ingest/mqtt/stop`, {
+            method: 'POST',
+          }).catch(() => {});
+        };
+      }
+
+      if (hasSynth || hasModbusHost || hasHttpActivePoll || hasOpcBridge) {
         void runServerFrame();
         const timer = window.setInterval(() => {
           void runServerFrame();
@@ -586,7 +823,7 @@ export default function App() {
         return () => window.clearInterval(timer);
       }
 
-      if (hasPushListener) {
+      if (httpNode || opcNode) {
         const pollLive = () => {
           apiFetch<{ frame: LiveSignalFrame | null }>(
             `/api/projects/${activeProject.id}/live-frame`
@@ -601,7 +838,7 @@ export default function App() {
           void refreshActiveProjectTelemetry(activeProject.id);
         };
         pollLive();
-        const timer = window.setInterval(pollLive, 1500);
+        const timer = window.setInterval(pollLive, 1200);
         return () => window.clearInterval(timer);
       }
 
@@ -612,7 +849,7 @@ export default function App() {
         level: 'WARN',
         source: 'Input Check',
         message:
-          'No live signal source active. Connect Web Serial, load a CSV waveform, set a reachable Modbus TCP host in the source node, POST samples to the API, or add a Calibrated Signal Gen block.',
+          'No live signal source active. Connect Web Serial/RS485, load a CSV waveform, configure a Modbus TCP/MQTT/HTTP/OPC-UA endpoint, POST samples to /api/v1/predict/:slug, or add a Calibrated Signal Gen block.',
         isAnomaly: false,
       });
       return;
@@ -631,8 +868,10 @@ export default function App() {
     isRunning,
     serialConnected,
     csvDataset,
+    connections,
     activeView,
     telemetryPaused,
+    flushPendingGraphSave,
     runServerFrame,
     refreshActiveProjectTelemetry,
     handleAppendLog,
@@ -904,6 +1143,11 @@ export default function App() {
     category: ConnectionCategory;
     brokerUrl: string;
     topicOrRegister: string;
+    username?: string;
+    passwordInput?: string;
+    payloadParser?: string;
+    baudRate?: number;
+    slaveId?: number;
   }): Promise<DataSourceConnection | null> => {
     const res = await apiFetch<{ connection: DataSourceConnection }>(
       '/api/connections',
@@ -1078,7 +1322,7 @@ export default function App() {
       return {
         active: true as const,
         mode: 'serial' as const,
-        label: 'Web Serial Live',
+        label: serialMode === 'modbus_rtu' ? 'Modbus RTU Live' : 'Web Serial Live',
       };
     }
     if (csvDataset && csvDataset.flatSamples.length >= 16) {
@@ -1091,16 +1335,36 @@ export default function App() {
       };
     }
     if (activeProject && isRunning) {
+      const mqttNode = activeProject.nodes.find((n) => n.data.blockId === 'mqtt_sub');
+      if (mqttNode) {
+        const topic = String(
+          mqttNode.data.params?.topic ?? activeProject.mqttInputTopic
+        ).trim();
+        return {
+          active: true as const,
+          mode: 'http' as const,
+          label: `MQTT Sub | ${topic || 'Subscribed'}`,
+        };
+      }
       const modbusNode = activeProject.nodes.find((n) => n.data.blockId === 'modbus_tcp');
-      const host =
-        typeof modbusNode?.data.params?.host === 'string'
-          ? modbusNode.data.params.host.trim()
-          : '';
+      const mbConnId = Number(modbusNode?.data.params?.connectionId ?? 0);
+      const mbConn = mbConnId > 0 ? connections.find((c) => c.id === mbConnId) : undefined;
+      const host = String(modbusNode?.data.params?.host ?? mbConn?.brokerUrl ?? '').trim();
       if (host) {
         return {
           active: true as const,
           mode: 'modbus' as const,
           label: `Modbus TCP | ${host}`,
+        };
+      }
+      const httpNode = activeProject.nodes.find((n) => n.data.blockId === 'http_ingest');
+      const opcNode = activeProject.nodes.find((n) => n.data.blockId === 'opc_ua');
+      const opcEndpoint = String(opcNode?.data.params?.endpointUrl ?? '').trim();
+      if (opcNode && opcEndpoint.startsWith('http')) {
+        return {
+          active: true as const,
+          mode: 'http' as const,
+          label: 'OPC-UA REST Bridge',
         };
       }
       if (hasCalibratedSignalGenerator(activeProject)) {
@@ -1110,14 +1374,21 @@ export default function App() {
           label: 'Calibrated Signal Gen',
         };
       }
-      const hasPush = activeProject.nodes.some(
-        (n) => n.data.blockId === 'http_ingest' || n.data.blockId === 'mqtt_sub'
-      );
-      if (hasPush) {
+      if (httpNode || opcNode) {
+        const httpConnId = Number(httpNode?.data.params?.connectionId ?? 0);
+        const httpConn =
+          httpConnId > 0 ? connections.find((c) => c.id === httpConnId) : undefined;
+        const pollUrl = String(
+          httpNode?.data.params?.pollUrl ?? httpConn?.brokerUrl ?? ''
+        ).trim();
+        const method = String(httpNode?.data.params?.method ?? 'POST').toUpperCase();
         return {
           active: true as const,
           mode: 'http' as const,
-          label: 'Listening | HTTP/MQTT Push',
+          label:
+            pollUrl.startsWith('http') && method !== 'POST'
+              ? 'Polling | HTTP GET'
+              : 'Listening | HTTP Push',
         };
       }
     }
@@ -1133,7 +1404,16 @@ export default function App() {
       mode: 'idle' as const,
       label: 'Idle | No Live Input',
     };
-  }, [serialConnected, csvDataset, csvFilename, isRunning, activeProject, liveFrame]);
+  }, [
+    serialConnected,
+    serialMode,
+    csvDataset,
+    csvFilename,
+    isRunning,
+    activeProject,
+    connections,
+    liveFrame,
+  ]);
 
   if (authChecking) {
     return (
@@ -1250,11 +1530,12 @@ export default function App() {
       {activeView === 'experiment' && (
         <ExperimentView
           project={activeProject}
+          connections={connections}
           liveFrame={liveFrame}
           isRunning={isRunning}
           serialSupported={serialSupported}
           serialConnected={serialConnected}
-          onToggleSerial={() => void handleToggleWebSerial()}
+          onToggleSerial={(mode) => void handleToggleWebSerial(mode)}
           logs={telemetryLogs}
           csvDatasetName={csvFilename}
           csvSampleCount={csvDataset?.flatSamples.length ?? 0}

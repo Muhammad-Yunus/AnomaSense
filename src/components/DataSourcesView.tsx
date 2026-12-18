@@ -38,6 +38,9 @@ interface DataSourcesViewProps {
     topicOrRegister: string;
     username?: string;
     passwordInput?: string;
+    payloadParser?: string;
+    baudRate?: number;
+    slaveId?: number;
   }) => Promise<DataSourceConnection | null>;
   onDeleteConnection: (connId: number) => Promise<void>;
   onProbeConnection: (
@@ -104,6 +107,11 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
   const [newProtocol, setNewProtocol] = useState<ConnectionProtocol>('Modbus TCP');
   const [newUrl, setNewUrl] = useState('192.168.10.45:502');
   const [newTopic, setNewTopic] = useState('0x4001-0x4008 (Holding)');
+  const [newUsername, setNewUsername] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newParser, setNewParser] = useState('Int16 BigEndian Scale 0.01');
+  const [newBaud, setNewBaud] = useState(115200);
+  const [newSlaveId, setNewSlaveId] = useState(1);
 
   const counts = useMemo(() => {
     return {
@@ -266,11 +274,53 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
       category: cat,
       brokerUrl: newUrl,
       topicOrRegister: newTopic,
+      username: newUsername.trim() || undefined,
+      passwordInput: newPassword || undefined,
+      payloadParser: newParser,
+      baudRate:
+        newProtocol === 'Web Serial (UART)' || newProtocol === 'Modbus RTU'
+          ? newBaud
+          : undefined,
+      slaveId:
+        newProtocol === 'Modbus TCP' || newProtocol === 'Modbus RTU'
+          ? newSlaveId
+          : undefined,
     });
     if (created) {
       setSelectedId(created.id);
+      setNewUsername('');
+      setNewPassword('');
     }
     onCloseNewModal();
+  };
+
+  const handleLoadWorkspaceCsv = async (targetUrl: string) => {
+    const clean = targetUrl.trim();
+    if (!clean.startsWith('/assets/')) {
+      setProbeMsg('Workspace preview only fetches /assets/*.csv files; use Load CSV for local files.');
+      return;
+    }
+    try {
+      const resp = await fetch(clean);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      const dataset = parseCsvDataset(text);
+      if (dataset.flatSamples.length < 16) {
+        setProbeMsg(`CSV '${clean}' requires at least 16 numeric samples.`);
+        return;
+      }
+      const rms = Number(
+        Math.sqrt(
+          dataset.flatSamples.reduce((a, v) => a + v * v, 0) /
+            dataset.flatSamples.length
+        ).toFixed(3)
+      );
+      const fname = clean.split('/').pop() || 'workspace.csv';
+      setCsvPreview({ filename: fname, dataset, rms });
+      setProbeMsg(`Loaded workspace CSV '${fname}' (${dataset.flatSamples.length} samples)`);
+    } catch (err) {
+      setProbeMsg(err instanceof Error ? err.message : 'Failed to load workspace CSV');
+    }
   };
 
   const handleCsvFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -643,6 +693,27 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
               </div>
             )}
 
+            {draft.category === 'File / Dataset' && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 py-1.5 px-2.5 rounded-[5px] border border-[#D1D1D1] bg-white hover:bg-[#F5F5F5] text-[12px] font-medium text-[#242424] cursor-pointer"
+                >
+                  Upload Local CSV
+                </button>
+                {draft.brokerUrl.trim().startsWith('/assets/') && (
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadWorkspaceCsv(draft.brokerUrl)}
+                    className="flex-1 py-1.5 px-2.5 rounded-[5px] border border-[#B8D7F4] bg-[#EBF3FC] hover:bg-[#DCEBFA] text-[12px] font-medium text-[#0078D4] cursor-pointer"
+                  >
+                    Load Workspace CSV
+                  </button>
+                )}
+              </div>
+            )}
+
             {csvPreview && draft.category === 'File / Dataset' && (
               <div className="rounded-[6px] bg-[#EBF3FC] border border-[#B8D7F4] p-3 space-y-2">
                 <p className="text-[12px] font-semibold text-[#0078D4]">
@@ -765,21 +836,31 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
                     if (nextProto === 'Modbus TCP') {
                       setNewUrl('192.168.10.45:502');
                       setNewTopic('0x4001-0x4008 (Holding)');
+                      setNewParser('Int16 BigEndian Scale 0.01');
+                      setNewSlaveId(1);
                     } else if (nextProto === 'Modbus RTU') {
                       setNewUrl('COM4 @ 115200');
                       setNewTopic('0x3000-0x3008 (Input)');
+                      setNewParser('UInt16 Modbus RTU CRC16');
+                      setNewBaud(115200);
+                      setNewSlaveId(1);
                     } else if (nextProto === 'MQTT Subscriber (TLS)') {
                       setNewUrl('mqtts://broker.plant.local:8883');
                       setNewTopic('sensors/line_a/#');
+                      setNewParser('JSON Path: $.samples[*]');
                     } else if (nextProto === 'HTTP Webhook (REST)') {
                       setNewUrl('https://telemetry.plant.local/ingest');
                       setNewTopic('/api/v1/predict/stream');
+                      setNewParser('JSON Path: $.samples[*]');
                     } else if (nextProto === 'Web Serial (UART)') {
                       setNewUrl('USB-UART @ 921600 bps');
                       setNewTopic('CSV / JSON Frame Stream');
+                      setNewParser('JSON Path: $.accel[0:2]');
+                      setNewBaud(921600);
                     } else {
-                      setNewUrl('/assets/dataset.csv');
+                      setNewUrl('/assets/ecg_arrhythmia_timeseries_dataset.csv');
                       setNewTopic('Cols: signal_ch0..chN');
+                      setNewParser('CSV Delimited (Header Row 1)');
                     }
                   }}
                   className="w-full px-3 py-1.5 rounded-[6px] border border-[#D1D1D1] bg-white focus:outline-none focus:border-[#0078D4]"
@@ -816,6 +897,84 @@ export const DataSourcesView: React.FC<DataSourcesViewProps> = ({
                   className="w-full px-3 py-1.5 rounded-[6px] border border-[#D1D1D1] font-mono text-[12px] focus:outline-none focus:border-[#0078D4]"
                 />
               </div>
+              <div>
+                <label className="block font-medium text-[#242424] mb-1">
+                  Payload Parser
+                </label>
+                <select
+                  value={newParser}
+                  onChange={(e) => setNewParser(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-[6px] border border-[#D1D1D1] bg-white text-[12px] focus:outline-none focus:border-[#0078D4]"
+                >
+                  <option value="JSON Path: $.samples[*]">JSON Path: $.samples[*]</option>
+                  <option value="JSON Path: $.accel[0:2]">JSON Path: $.accel[0:2]</option>
+                  <option value="JSON Path: $.vibration[*]">JSON Path: $.vibration[*]</option>
+                  <option value="Int16 BigEndian Scale 0.01">Int16 BigEndian Scale 0.01</option>
+                  <option value="Binary Float32 LittleEndian">Binary Float32 LittleEndian</option>
+                  <option value="UInt16 Modbus RTU CRC16">UInt16 Modbus RTU CRC16</option>
+                  <option value="CSV Delimited (Header Row 1)">CSV Delimited (Header Row 1)</option>
+                </select>
+              </div>
+              {(newProtocol === 'MQTT Subscriber (TLS)' || newProtocol === 'HTTP Webhook (REST)') && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-[#525252] mb-1">
+                      Username (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={newUsername}
+                      onChange={(e) => setNewUsername(e.target.value)}
+                      placeholder="sensor-client"
+                      className="w-full px-2.5 py-1.5 rounded-[6px] border border-[#D1D1D1] text-[12px] focus:outline-none focus:border-[#0078D4]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11.5px] font-medium text-[#525252] mb-1">
+                      Password / Token
+                    </label>
+                    <input
+                      type="password"
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Encrypted AES-256"
+                      className="w-full px-2.5 py-1.5 rounded-[6px] border border-[#D1D1D1] text-[12px] focus:outline-none focus:border-[#0078D4]"
+                    />
+                  </div>
+                </div>
+              )}
+              {(newProtocol === 'Web Serial (UART)' ||
+                newProtocol === 'Modbus RTU' ||
+                newProtocol === 'Modbus TCP') && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  {(newProtocol === 'Web Serial (UART)' || newProtocol === 'Modbus RTU') && (
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-[#525252] mb-1">
+                        Baud Rate
+                      </label>
+                      <input
+                        type="number"
+                        value={newBaud}
+                        onChange={(e) => setNewBaud(Number(e.target.value) || 115200)}
+                        className="w-full px-2.5 py-1.5 rounded-[6px] border border-[#D1D1D1] font-mono text-[12px] focus:outline-none focus:border-[#0078D4]"
+                      />
+                    </div>
+                  )}
+                  {(newProtocol === 'Modbus TCP' || newProtocol === 'Modbus RTU') && (
+                    <div>
+                      <label className="block text-[11.5px] font-medium text-[#525252] mb-1">
+                        Slave / Unit ID
+                      </label>
+                      <input
+                        type="number"
+                        value={newSlaveId}
+                        onChange={(e) => setNewSlaveId(Number(e.target.value) || 1)}
+                        className="w-full px-2.5 py-1.5 rounded-[6px] border border-[#D1D1D1] font-mono text-[12px] focus:outline-none focus:border-[#0078D4]"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             <div className="px-5 py-3 bg-[#FAFAFA] border-t border-[#E0E0E0] flex justify-end gap-2">
               <button

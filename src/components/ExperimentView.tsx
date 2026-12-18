@@ -41,6 +41,7 @@ import {
 } from '../shared/blockCatalog';
 import { hasCalibratedSignalGenerator } from '../shared/dspEngine';
 import type {
+  DataSourceConnection,
   LiveSignalFrame,
   LogEntry,
   ProjectItem,
@@ -62,11 +63,12 @@ export interface ExperimentLiveStatus {
 
 interface ExperimentViewProps {
   project: ProjectItem;
+  connections: DataSourceConnection[];
   liveFrame: LiveSignalFrame | null;
   isRunning: boolean;
   serialSupported: boolean;
   serialConnected: boolean;
-  onToggleSerial: () => void;
+  onToggleSerial: (mode?: 'web_serial' | 'modbus_rtu') => void;
   logs: LogEntry[];
   csvDatasetName: string | null;
   csvSampleCount: number;
@@ -95,7 +97,9 @@ const CanvasControlsOverlay: React.FC<{
   onUploadCsvClick: () => void;
   serialSupported: boolean;
   serialConnected: boolean;
-  onToggleSerial: () => void;
+  showWebSerial: boolean;
+  showModbusRtu: boolean;
+  onToggleSerial: (mode?: 'web_serial' | 'modbus_rtu') => void;
   showSynthImpulse: boolean;
   onTriggerPulse: () => void;
   csvDatasetName: string | null;
@@ -108,6 +112,8 @@ const CanvasControlsOverlay: React.FC<{
   onUploadCsvClick,
   serialSupported,
   serialConnected,
+  showWebSerial,
+  showModbusRtu,
   onToggleSerial,
   showSynthImpulse,
   onTriggerPulse,
@@ -187,28 +193,55 @@ const CanvasControlsOverlay: React.FC<{
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onToggleSerial}
-          disabled={!serialSupported}
-          title={
-            serialSupported
-              ? serialConnected
-                ? 'Disconnect live Web Serial UART port'
-                : 'Connect real hardware via Web Serial (UART)'
-              : 'Web Serial API requires Chromium (Chrome/Edge) over HTTPS/localhost'
-          }
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border shadow-sm text-[12px] font-medium transition-colors ${
-            !serialSupported
-              ? 'bg-[#F5F5F5] border-[#E0E0E0] text-[#9E9E9E] cursor-not-allowed'
-              : serialConnected
-              ? 'bg-[#DFF6DD] border-[#A7D9A4] text-[#107C10] hover:bg-[#CDEFD0] cursor-pointer'
-              : 'bg-white border-[#D8D8D8] text-[#242424] hover:bg-[#EBF3FC] hover:border-[#B8D7F4] hover:text-[#0078D4] cursor-pointer'
-          }`}
-        >
-          <Usb className="w-3.5 h-3.5" />
-          {serialConnected ? 'Disconnect Serial' : 'Connect Serial'}
-        </button>
+        {showWebSerial && (
+          <button
+            type="button"
+            onClick={() => onToggleSerial('web_serial')}
+            disabled={!serialSupported}
+            title={
+              serialSupported
+                ? serialConnected
+                  ? 'Disconnect live Web Serial UART port'
+                  : 'Connect real hardware via Web Serial (UART)'
+                : 'Web Serial API requires Chromium (Chrome/Edge) over HTTPS/localhost'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border shadow-sm text-[12px] font-medium transition-colors ${
+              !serialSupported
+                ? 'bg-[#F5F5F5] border-[#E0E0E0] text-[#9E9E9E] cursor-not-allowed'
+                : serialConnected
+                ? 'bg-[#DFF6DD] border-[#A7D9A4] text-[#107C10] hover:bg-[#CDEFD0] cursor-pointer'
+                : 'bg-white border-[#D8D8D8] text-[#242424] hover:bg-[#EBF3FC] hover:border-[#B8D7F4] hover:text-[#0078D4] cursor-pointer'
+            }`}
+          >
+            <Usb className="w-3.5 h-3.5" />
+            {serialConnected ? 'Disconnect Serial' : 'Connect Serial'}
+          </button>
+        )}
+
+        {showModbusRtu && (
+          <button
+            type="button"
+            onClick={() => onToggleSerial('modbus_rtu')}
+            disabled={!serialSupported}
+            title={
+              serialSupported
+                ? serialConnected
+                  ? 'Disconnect live USB-RS485 Modbus RTU port'
+                  : 'Connect USB-RS485 adapter via Web Serial (Modbus RTU CRC16)'
+                : 'Web Serial API requires Chromium (Chrome/Edge) over HTTPS/localhost'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border shadow-sm text-[12px] font-medium transition-colors ${
+              !serialSupported
+                ? 'bg-[#F5F5F5] border-[#E0E0E0] text-[#9E9E9E] cursor-not-allowed'
+                : serialConnected
+                ? 'bg-[#DFF6DD] border-[#A7D9A4] text-[#107C10] hover:bg-[#CDEFD0] cursor-pointer'
+                : 'bg-white border-[#D8D8D8] text-[#242424] hover:bg-[#EBF3FC] hover:border-[#B8D7F4] hover:text-[#0078D4] cursor-pointer'
+            }`}
+          >
+            <Usb className="w-3.5 h-3.5" />
+            {serialConnected ? 'Disconnect RS485' : 'Connect RS485'}
+          </button>
+        )}
 
         {showSynthImpulse && (
           <button
@@ -227,6 +260,7 @@ const CanvasControlsOverlay: React.FC<{
 
 const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
   project,
+  connections,
   liveFrame,
   isRunning,
   serialSupported,
@@ -439,6 +473,73 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
         };
       })
     );
+  };
+
+  const handleLinkDataSource = (connIdStr: string) => {
+    if (!selectedNode) return;
+    const connId = Number(connIdStr);
+    const conn = Number.isInteger(connId) && connId > 0
+      ? connections.find((c) => c.id === connId)
+      : undefined;
+
+    setNodes((nds) =>
+      nds.map((n) => {
+        if (n.id !== selectedNode.id) return n;
+        const nextParams: Record<string, string | number> = {
+          ...(selectedNodeSpec?.defaultParams ?? {}),
+          ...(n.data.params ?? {}),
+          connectionId: conn ? conn.id : 0,
+        };
+        if (conn) {
+          if (n.data.blockId === 'modbus_tcp') {
+            const clean = conn.brokerUrl.trim().replace(/^(modbus|tcp):\/\//i, '').split('/')[0];
+            const [h, p] = clean.split(':');
+            if (h) nextParams['host'] = h;
+            if (p && Number(p) > 0) nextParams['port'] = Number(p);
+            if (conn.slaveId) nextParams['slaveId'] = conn.slaveId;
+            if (conn.topicOrRegister.toLowerCase().includes('input')) nextParams['functionCode'] = 4;
+          } else if (n.data.blockId === 'modbus_rtu') {
+            if (conn.baudRate) nextParams['baudRate'] = conn.baudRate;
+            if (conn.slaveId) nextParams['slaveId'] = conn.slaveId;
+          } else if (n.data.blockId === 'web_serial') {
+            if (conn.baudRate) nextParams['baudRate'] = conn.baudRate;
+          } else if (n.data.blockId === 'mqtt_sub') {
+            if (conn.brokerUrl) nextParams['brokerUrl'] = conn.brokerUrl;
+            if (conn.topicOrRegister) nextParams['topic'] = conn.topicOrRegister;
+            if (conn.clientId) nextParams['clientId'] = conn.clientId;
+          } else if (n.data.blockId === 'http_ingest') {
+            if (conn.brokerUrl.startsWith('http')) nextParams['pollUrl'] = conn.brokerUrl;
+            if (conn.topicOrRegister.startsWith('/')) nextParams['route'] = conn.topicOrRegister;
+          } else if (n.data.blockId === 'csv_replay') {
+            if (conn.brokerUrl) {
+              nextParams['datasetUrl'] = conn.brokerUrl;
+              nextParams['datasetFile'] = conn.brokerUrl.split('/').pop() || 'dataset.csv';
+            }
+          }
+        }
+        return {
+          ...n,
+          data: {
+            ...n.data,
+            params: nextParams,
+            subtitle: conn ? `${conn.name}` : n.data.subtitle,
+          },
+        };
+      })
+    );
+
+    if (conn && conn.protocolType === 'File / Dataset (CSV)' && conn.brokerUrl.startsWith('/assets/')) {
+      const fname = conn.brokerUrl.split('/').pop() || 'dataset.csv';
+      fetch(conn.brokerUrl)
+        .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((text) => {
+          const parsed = parseCsvDataset(text);
+          if (parsed.flatSamples.length >= 16) {
+            onLoadCsvDataset(parsed, fname);
+          }
+        })
+        .catch(() => {});
+    }
   };
 
   const handleUpdateSelectedLabel = (newLabel: string) => {
@@ -806,6 +907,11 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
                 onUploadCsvClick={() => csvInputRef.current?.click()}
                 serialSupported={serialSupported}
                 serialConnected={serialConnected}
+                showModbusRtu={nodes.some((n) => n.data.blockId === 'modbus_rtu')}
+                showWebSerial={
+                  nodes.some((n) => n.data.blockId === 'web_serial') ||
+                  !nodes.some((n) => n.data.blockId === 'modbus_rtu')
+                }
                 onToggleSerial={onToggleSerial}
                 showSynthImpulse={showSynthImpulse}
                 onTriggerPulse={onTriggerAnomalyPulse}
@@ -1060,13 +1166,35 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
                       <h3 className="text-[12px] font-semibold text-[#242424]">
                         DSP &amp; Model Parameters
                       </h3>
-                      {Object.entries(mergedSelectedParams).length === 0 ? (
+                      {selectedNode.data.category === 'SOURCES' &&
+                        selectedNode.data.blockId !== 'sine_synth' && (
+                          <div className="pb-2 mb-1 border-b border-[#F0F0F0]">
+                            <label className="block text-[11px] font-medium text-[#525252] mb-1">
+                              Linked Data Source (Credentials &amp; Config)
+                            </label>
+                            <select
+                              value={String(mergedSelectedParams['connectionId'] ?? 0)}
+                              onChange={(e) => handleLinkDataSource(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-[5px] border border-[#D1D1D1] text-[12px] bg-white focus:outline-none focus:border-[#0078D4]"
+                            >
+                              <option value="0">— Manual Block Parameters —</option>
+                              {connections.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name} ({c.protocolType})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      {Object.entries(mergedSelectedParams).filter(([k]) => k !== 'connectionId').length === 0 ? (
                         <p className="text-[#707070] text-[11.5px]">
                           No configurable scalar parameters for this block.
                         </p>
                       ) : (
                         <div className="space-y-2">
-                          {Object.entries(mergedSelectedParams).map(([key, val]) => (
+                          {Object.entries(mergedSelectedParams)
+                            .filter(([k]) => k !== 'connectionId')
+                            .map(([key, val]) => (
                             <div
                               key={key}
                               className="flex items-center justify-between gap-3"
@@ -1098,6 +1226,54 @@ const ExperimentCanvasInner: React.FC<ExperimentViewProps> = ({
                                   <option value="0.5x">0.5x</option>
                                   <option value="1.0x">1.0x</option>
                                   <option value="2.0x">2.0x</option>
+                                </select>
+                              ) : key === 'format' ? (
+                                <select
+                                  value={String(val)}
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] bg-white focus:outline-none focus:border-[#0078D4]"
+                                >
+                                  <option value="auto">auto</option>
+                                  <option value="int16">int16</option>
+                                  <option value="uint16">uint16</option>
+                                  <option value="float32_be">float32_be</option>
+                                  <option value="float32_le">float32_le</option>
+                                </select>
+                              ) : key === 'functionCode' ? (
+                                <select
+                                  value={String(val)}
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] bg-white focus:outline-none focus:border-[#0078D4]"
+                                >
+                                  <option value="3">3 (Holding)</option>
+                                  <option value="4">4 (Input)</option>
+                                </select>
+                              ) : key === 'method' ? (
+                                <select
+                                  value={String(val)}
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] bg-white focus:outline-none focus:border-[#0078D4]"
+                                >
+                                  <option value="POST">POST (Webhook Push)</option>
+                                  <option value="GET">GET (Poll Endpoint)</option>
+                                </select>
+                              ) : key === 'qos' ? (
+                                <select
+                                  value={String(val)}
+                                  onChange={(e) =>
+                                    handleUpdateSelectedParam(key, e.target.value)
+                                  }
+                                  className="w-36 px-2 py-1 rounded-[5px] border border-[#D1D1D1] font-mono text-[11.5px] bg-white focus:outline-none focus:border-[#0078D4]"
+                                >
+                                  <option value="0">0 (At most once)</option>
+                                  <option value="1">1 (At least once)</option>
+                                  <option value="2">2 (Exactly once)</option>
                                 </select>
                               ) : (
                                 <input

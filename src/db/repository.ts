@@ -27,6 +27,7 @@ import {
   usersSqlite,
 } from './schema.sqlite.ts';
 import {
+  decryptSecret,
   encryptSecret,
   generateApiToken,
   hashApiToken,
@@ -999,6 +1000,38 @@ export async function getUserConnectionById(
   } catch (err) {
     console.error('getUserConnectionById error:', err);
     throw new Error('Failed to load connection', { cause: err });
+  }
+}
+
+export async function getUserConnectionWithSecret(
+  userId: number,
+  connId: number
+): Promise<(DataSourceConnection & { passwordPlain: string }) | null> {
+  try {
+    const row =
+      getDbDialect() === 'postgresql'
+        ? (
+            await getPgDb()
+              .select()
+              .from(dataSources)
+              .where(and(eq(dataSources.id, connId), eq(dataSources.userId, userId)))
+          )[0]
+        : (
+            await getSqliteDb()
+              .select()
+              .from(dataSourcesSqlite)
+              .where(
+                and(eq(dataSourcesSqlite.id, connId), eq(dataSourcesSqlite.userId, userId))
+              )
+          )[0];
+    if (!row) return null;
+    return {
+      ...mapConnectionRow(row),
+      passwordPlain: row.passwordEnc ? decryptSecret(row.passwordEnc) : '',
+    };
+  } catch (err) {
+    console.error('getUserConnectionWithSecret error:', err);
+    throw new Error('Failed to load connection credentials', { cause: err });
   }
 }
 

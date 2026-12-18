@@ -22,6 +22,7 @@ import {
   getTelemetryForProject,
   getUserConnectionById,
   getUserConnections,
+  getUserConnectionWithSecret,
   getUserProjectById,
   getUserProjects,
   insertTelemetryLog,
@@ -44,6 +45,14 @@ import {
   verifyPassword,
   verifySessionToken,
 } from './src/server/auth.ts';
+import {
+  decodeModbusRegisterPayload,
+  MqttIngestManager,
+  parseIngestedPayload,
+  parseRegisterSpec,
+  probeMqttBroker,
+  SampleRingBufferStore,
+} from './src/server/payloadIngestor.ts';
 import {
   executePipelineGraph,
   generateCalibratedSineFromNode,
@@ -120,29 +129,70 @@ async function safeValidateWebhookUrl(rawUrl: string): Promise<{ ok: boolean; re
   return { ok: true };
 }
 
-// Per-project latest live ingested frame (from real HTTP webhook, Web Serial, CSV, or Modbus TCP)
+// Per-project latest live ingested frame (from real HTTP webhook, Web Serial, CSV, MQTT, or Modbus TCP)
 const liveFrameStore = new Map<number, LiveSignalFrame>();
+const mqttIngestManager = new MqttIngestManager();
+const httpSampleRingStore = new SampleRingBufferStore();
+
+function buildOutboundAuthHeader(username?: string, password?: string): string | undefined {
+  if (username && password) {
+    return `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
+  }
+  if (password) {
+    return password.startsWith('Bearer ') ? password : `Bearer ${password}`;
+  }
+  return undefined;
+}
+
+function isLoopbackOrMetadataIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return a === 127 || (a === 169 && b === 254) || a === 0;
+  }
+  const lower = ip.toLowerCase();
+  return lower === '::1' || lower.startsWith('fe80');
+}
+
+async function assertNonLoopbackHost(rawHost: string): Promise<string> {
+  const cleanHost = rawHost.trim();
+  const lower = cleanHost.toLowerCase();
+  if (!cleanHost || lower === 'localhost' || lower.endsWith('.localhost')) {
+    throw new Error('Loopback/metadata endpoints are blocked');
+  }
+  if (net.isIP(cleanHost)) {
+    if (isLoopbackOrMetadataIp(cleanHost)) {
+      throw new Error('Loopback/metadata endpoints are blocked');
+    }
+    return cleanHost;
+  }
+  const resolved = await dns.lookup(cleanHost);
+  if (isLoopbackOrMetadataIp(resolved.address)) {
+    throw new Error(`Host resolves to blocked loopback/metadata IP (${resolved.address})`);
+  }
+  return resolved.address;
+}
 
 async function readModbusTcpRegisters(opts: {
   host: string;
   port: number;
   unitId: number;
+  functionCode?: 3 | 4;
   startRegister: number;
   count: number;
   scale: number;
+  format?: string;
 }): Promise<number[]> {
   const cleanHost = opts.host.trim();
   if (!cleanHost) throw new Error('Modbus TCP host is not configured');
-  if (cleanHost === '169.254.169.254') {
-    throw new Error('Blocked metadata endpoint');
-  }
+  const connectHost = await assertNonLoopbackHost(cleanHost);
   const count = Math.max(16, Math.min(125, Math.round(opts.count)));
   const port = Math.max(1, Math.min(65535, Math.round(opts.port)));
   const unitId = Math.max(0, Math.min(255, Math.round(opts.unitId)));
+  const fc = opts.functionCode === 4 ? 4 : 3;
   const startReg = Math.max(0, Math.min(65535, Math.round(opts.startRegister)));
 
   return new Promise<number[]>((resolve, reject) => {
-    const socket = net.createConnection({ host: cleanHost, port, timeout: 1400 });
+    const socket = net.createConnection({ host: connectHost, port, timeout: 1600 });
     const chunks: Buffer[] = [];
     let settled = false;
 
@@ -161,7 +211,7 @@ async function readModbusTcpRegisters(opts: {
       adu.writeUInt16BE(0, 2); // Protocol ID = 0 (Modbus)
       adu.writeUInt16BE(6, 4); // Length
       adu.writeUInt8(unitId, 6);
-      adu.writeUInt8(3, 7); // Function Code 0x03 Read Holding Registers
+      adu.writeUInt8(fc, 7); // FC 0x03 Holding or FC 0x04 Input Registers
       adu.writeUInt16BE(startReg, 8);
       adu.writeUInt16BE(count, 10);
       socket.write(adu);
@@ -172,16 +222,16 @@ async function readModbusTcpRegisters(opts: {
       const buf = Buffer.concat(chunks);
       if (buf.length < 9) return;
       const byteCount = buf.readUInt8(8);
-      const fc = buf.readUInt8(7);
-      if (fc >= 0x80) {
+      const respFc = buf.readUInt8(7);
+      if (respFc >= 0x80) {
         finish(new Error(`Modbus exception code 0x${byteCount.toString(16)}`));
         return;
       }
       if (buf.length >= 9 + byteCount) {
-        const samples: number[] = [];
-        for (let i = 0; i + 1 < byteCount; i += 2) {
-          samples.push(buf.readInt16BE(9 + i) * opts.scale);
-        }
+        const samples = decodeModbusRegisterPayload(buf, byteCount, {
+          scale: opts.scale,
+          format: opts.format,
+        });
         finish(null, samples);
       }
     });
@@ -207,6 +257,7 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
+  app.use(express.text({ type: ['text/plain', 'text/csv'], limit: '2mb' }));
   app.use(cookieParser());
 
   app.get('/api/health', async (_req, res) => {
@@ -337,10 +388,11 @@ async function startServer() {
   app.post('/api/auth/reset-workspace', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.authUser!.uid;
-      for (const [pid, frame] of liveFrameStore.entries()) {
-        void frame;
-        const proj = await getUserProjectById(uid, pid);
-        if (proj) liveFrameStore.delete(pid);
+      const userProjects = await getUserProjects(uid);
+      for (const proj of userProjects) {
+        liveFrameStore.delete(proj.id);
+        mqttIngestManager.stop(proj.id);
+        httpSampleRingStore.clear(proj.id);
       }
       const user = await resetUserWorkspace(uid);
       if (!user) {
@@ -366,6 +418,8 @@ async function startServer() {
       }
       for (const proj of userProjects) {
         liveFrameStore.delete(proj.id);
+        mqttIngestManager.stop(proj.id);
+        httpSampleRingStore.clear(proj.id);
       }
       res.json({ ok: true });
     } catch (error) {
@@ -508,6 +562,8 @@ async function startServer() {
         return;
       }
       liveFrameStore.delete(projectId);
+      mqttIngestManager.stop(projectId);
+      httpSampleRingStore.clear(projectId);
       res.json({ ok: true });
     } catch (error) {
       console.error('Delete project error:', error);
@@ -592,7 +648,7 @@ async function startServer() {
     }
   });
 
-  // Poll latest real ingested frame (from external HTTP /api/v1/predict/:slug or hardware push)
+  // Poll latest real ingested frame (from external HTTP /api/v1/predict/:slug, MQTT broker, or hardware push)
   app.get('/api/projects/:id/live-frame', requireAuth, async (req: AuthRequest, res) => {
     try {
       const projectId = parsePositiveId(req.params['id']);
@@ -605,11 +661,160 @@ async function startServer() {
         res.status(404).json({ error: 'Project not found' });
         return;
       }
-      res.json({ frame: liveFrameStore.get(projectId) ?? null });
+      res.json({
+        frame: liveFrameStore.get(projectId) ?? null,
+        mqttStatus: mqttIngestManager.getStatus(projectId),
+      });
     } catch (error) {
       console.error('Live frame poll error:', error);
       res.status(500).json({ error: 'Failed to load live frame' });
     }
+  });
+
+  // Start real backend MQTT subscriber for mqtt_sub pipelines
+  app.post('/api/projects/:id/ingest/mqtt/start', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const projectId = parsePositiveId(req.params['id']);
+      if (!projectId) {
+        res.status(400).json({ error: 'Invalid project ID' });
+        return;
+      }
+      const project = await getUserProjectById(req.authUser!.uid, projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Project not found' });
+        return;
+      }
+      const mqttNode = project.nodes.find((n) => n.data.blockId === 'mqtt_sub');
+      const linkedConnId = Number(req.body?.connectionId ?? mqttNode?.data.params?.connectionId ?? 0);
+      const linkedConn =
+        Number.isInteger(linkedConnId) && linkedConnId > 0
+          ? await getUserConnectionWithSecret(req.authUser!.uid, linkedConnId)
+          : null;
+
+      const brokerUrl = String(
+        req.body?.brokerUrl ??
+          linkedConn?.brokerUrl ??
+          mqttNode?.data.params?.brokerUrl ??
+          ''
+      ).trim();
+
+      if (!brokerUrl) {
+        res.status(422).json({
+          error:
+            'No MQTT broker URL configured. Link an MQTT Broker connection in Node Properties or enter brokerUrl (e.g. mqtts://broker.example.com:8883).',
+          code: 'NO_MQTT_BROKER',
+        });
+        return;
+      }
+
+      const mqttLower = brokerUrl.toLowerCase();
+      if (!/^(mqtts?|wss?):\/\//.test(mqttLower)) {
+        res.status(422).json({
+          error: 'MQTT brokerUrl must start with mqtt://, mqtts://, ws://, or wss://',
+          code: 'INVALID_MQTT_SCHEME',
+        });
+        return;
+      }
+      const mqttHost = brokerUrl
+        .replace(/^(mqtts?|wss?):\/\//i, '')
+        .split('/')[0]
+        .split(':')[0];
+      try {
+        await assertNonLoopbackHost(mqttHost);
+      } catch (ssrfErr) {
+        res.status(422).json({
+          error: ssrfErr instanceof Error ? ssrfErr.message : 'MQTT broker host blocked by SSRF guard',
+          code: 'MQTT_BLOCKED',
+        });
+        return;
+      }
+
+      const topic = String(
+        req.body?.topic ??
+          linkedConn?.topicOrRegister ??
+          mqttNode?.data.params?.topic ??
+          project.mqttInputTopic
+      ).trim();
+      const qosRaw = Number(mqttNode?.data.params?.qos ?? 1);
+      const qos: 0 | 1 | 2 = qosRaw === 0 ? 0 : qosRaw === 2 ? 2 : 1;
+      const threshold =
+        typeof req.body?.threshold === 'number' ? req.body.threshold : undefined;
+      let frameSeq = 0;
+
+      const started = mqttIngestManager.start({
+        projectId,
+        brokerUrl,
+        topic,
+        qos,
+        clientId: String(mqttNode?.data.params?.clientId ?? linkedConn?.clientId ?? '').trim() || undefined,
+        username: linkedConn?.username || undefined,
+        password: linkedConn?.passwordPlain || undefined,
+        payloadParser: linkedConn?.payloadParser,
+        windowSize: project.windowSize,
+        onWindow: async ({ samples, ch1, ch3, topic: msgTopic }) => {
+          try {
+            const latestProject = (await getUserProjectById(req.authUser!.uid, projectId)) ?? project;
+            const frame = executePipelineGraph({
+              project: latestProject,
+              rawSignal: samples,
+              ch1,
+              ch2: samples,
+              ch3,
+              frameNumber: ++frameSeq,
+              prevHistory: liveFrameStore.get(projectId)?.anomalyHistory ?? [],
+              thresholdOverride: threshold,
+            });
+            liveFrameStore.set(projectId, frame);
+            await insertTelemetryLog({
+              userId: req.authUser!.uid,
+              projectId,
+              level: frame.isAnomaly ? 'WARN' : 'INFO',
+              source: frame.isAnomaly ? 'Anomaly' : 'MQTT Sub',
+              message: `MQTT [${msgTopic}] (${samples.length} pts) | Score: ${frame.anomalyScore} | Class: ${frame.predictedClass} (${frame.confidence}%) | Latency: ${frame.latencyMs} ms`,
+              isAnomaly: frame.isAnomaly,
+              anomalyScore: frame.anomalyScore,
+              predictedClass: frame.predictedClass,
+              confidence: frame.confidence,
+              rms: frame.rms,
+              kurtosis: frame.kurtosis,
+              latencyMs: frame.latencyMs,
+            });
+          } catch (err) {
+            console.error('MQTT message processing error:', err);
+          }
+        },
+        onError: (errMsg) => {
+          void insertTelemetryLog({
+            userId: req.authUser!.uid,
+            projectId,
+            level: 'ERROR',
+            source: 'MQTT Sub',
+            message: `MQTT broker error: ${errMsg}`,
+            isAnomaly: false,
+          }).catch(() => {});
+        },
+      });
+
+      res.json({ ok: true, ...started, status: mqttIngestManager.getStatus(projectId) });
+    } catch (error) {
+      console.error('Start MQTT ingest error:', error);
+      res.status(500).json({ error: 'Failed to start MQTT subscriber' });
+    }
+  });
+
+  app.post('/api/projects/:id/ingest/mqtt/stop', requireAuth, async (req: AuthRequest, res) => {
+    const projectId = parsePositiveId(req.params['id']);
+    if (!projectId) {
+      res.status(400).json({ error: 'Invalid project ID' });
+      return;
+    }
+    const project = await getUserProjectById(req.authUser!.uid, projectId);
+    if (!project) {
+      res.status(404).json({ error: 'Project not found' });
+      return;
+    }
+    mqttIngestManager.stop(projectId);
+    res.json({ ok: true });
   });
 
   // Real server-side pipeline frame execution & telemetry persistence (ZERO dummy fallback)
@@ -652,21 +857,52 @@ async function startServer() {
         signalOrigin = String(req.body?.sourceKind ?? 'Hardware/CSV Stream');
       } else {
         const modbusNode = project.nodes.find((n) => n.data.blockId === 'modbus_tcp');
-        const modbusHost = String(
-          req.body?.modbusHost ?? modbusNode?.data.params?.host ?? ''
+        const httpNode = project.nodes.find((n) => n.data.blockId === 'http_ingest');
+        const opcNode = project.nodes.find((n) => n.data.blockId === 'opc_ua');
+
+        const modbusConnId = Number(modbusNode?.data.params?.connectionId ?? 0);
+        const modbusConn =
+          modbusNode && Number.isInteger(modbusConnId) && modbusConnId > 0
+            ? await getUserConnectionWithSecret(req.authUser!.uid, modbusConnId)
+            : null;
+        const modbusHostRaw = String(
+          req.body?.modbusHost ??
+            modbusConn?.brokerUrl ??
+            modbusNode?.data.params?.host ??
+            ''
+        ).trim();
+        const [mbHostParsed, mbPortParsed] = modbusHostRaw.replace(/^(modbus|tcp):\/\//i, '').split(':');
+
+        const httpConnId = Number(httpNode?.data.params?.connectionId ?? 0);
+        const httpConn =
+          httpNode && Number.isInteger(httpConnId) && httpConnId > 0
+            ? await getUserConnectionWithSecret(req.authUser!.uid, httpConnId)
+            : null;
+        const httpPollUrl = String(
+          req.body?.pollUrl ?? httpNode?.data.params?.pollUrl ?? httpConn?.brokerUrl ?? ''
         ).trim();
 
-        if (modbusNode && modbusHost) {
+        const opcUrl = String(
+          req.body?.endpointUrl ?? opcNode?.data.params?.endpointUrl ?? ''
+        ).trim();
+
+        if (modbusNode && mbHostParsed) {
           try {
+            const regSpec = modbusConn?.topicOrRegister
+              ? parseRegisterSpec(modbusConn.topicOrRegister)
+              : null;
+            const fcParam = Number(modbusNode.data.params?.functionCode ?? regSpec?.functionCode ?? 3);
             ch2 = await readModbusTcpRegisters({
-              host: modbusHost,
-              port: Number(req.body?.modbusPort ?? modbusNode.data.params?.port ?? 502),
-              unitId: Number(req.body?.slaveId ?? modbusNode.data.params?.slaveId ?? 1),
-              startRegister: Number(modbusNode.data.params?.startRegister ?? 0),
-              count: Number(modbusNode.data.params?.registerCount ?? 32),
+              host: mbHostParsed,
+              port: Number(req.body?.modbusPort ?? mbPortParsed ?? modbusNode.data.params?.port ?? 502),
+              unitId: Number(req.body?.slaveId ?? modbusConn?.slaveId ?? modbusNode.data.params?.slaveId ?? 1),
+              functionCode: fcParam === 4 ? 4 : 3,
+              startRegister: Number(modbusNode.data.params?.startRegister ?? regSpec?.startRegister ?? 0),
+              count: Number(modbusNode.data.params?.registerCount ?? regSpec?.registerCount ?? 32),
               scale: Number(modbusNode.data.params?.scale ?? 0.01),
+              format: String(modbusNode.data.params?.format ?? modbusConn?.payloadParser ?? 'int16'),
             });
-            signalOrigin = `Modbus TCP (${modbusHost})`;
+            signalOrigin = `Modbus TCP (${mbHostParsed})`;
           } catch (mbErr) {
             res.status(422).json({
               error:
@@ -677,13 +913,97 @@ async function startServer() {
             });
             return;
           }
+        } else if (httpNode && httpPollUrl) {
+          const check = await safeValidateWebhookUrl(httpPollUrl);
+          if (!check.ok) {
+            res.status(422).json({
+              error: check.reason ?? 'HTTP poll URL failed SSRF validation',
+              code: 'HTTP_POLL_BLOCKED',
+            });
+            return;
+          }
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 3000);
+            const headers: Record<string, string> = { Accept: 'application/json, text/plain, text/csv' };
+            const authHeader = buildOutboundAuthHeader(httpConn?.username, httpConn?.passwordPlain);
+            if (authHeader) headers['Authorization'] = authHeader;
+            const resp = await fetch(httpPollUrl, { method: 'GET', headers, signal: ctrl.signal });
+            clearTimeout(timer);
+            if (!resp.ok) {
+              res.status(422).json({ error: `HTTP source returned status ${resp.status}`, code: 'HTTP_POLL_ERROR' });
+              return;
+            }
+            const ct = resp.headers.get('content-type') ?? '';
+            const rawText = await resp.text();
+            const parsed = parseIngestedPayload(rawText, ct, httpConn?.payloadParser);
+            if (parsed.samples.length < 16) {
+              res.status(422).json({
+                error: `HTTP endpoint returned ${parsed.samples.length} samples (requires >= 16 numeric samples).`,
+                code: 'HTTP_INSUFFICIENT_SAMPLES',
+              });
+              return;
+            }
+            ch2 = parsed.samples.slice(0, 512);
+            ch1 = parsed.ch1?.slice(0, 512);
+            ch3 = parsed.ch3?.slice(0, 512);
+            signalOrigin = `HTTP Poll (${new URL(httpPollUrl).hostname})`;
+          } catch (httpErr) {
+            res.status(422).json({
+              error: httpErr instanceof Error ? httpErr.message : 'Failed to fetch HTTP signal source',
+              code: 'HTTP_POLL_FAILED',
+            });
+            return;
+          }
+        } else if (opcNode && opcUrl) {
+          if (opcUrl.startsWith('http://') || opcUrl.startsWith('https://')) {
+            const check = await safeValidateWebhookUrl(opcUrl);
+            if (!check.ok) {
+              res.status(422).json({ error: check.reason ?? 'OPC-UA bridge URL blocked', code: 'OPCUA_BLOCKED' });
+              return;
+            }
+            try {
+              const nodeId = encodeURIComponent(String(opcNode.data.params?.nodeId ?? 'ns=2;s=Telemetry'));
+              const joiner = opcUrl.includes('?') ? '&' : '?';
+              const target = opcUrl.includes('nodeId=') ? opcUrl : `${opcUrl}${joiner}nodeId=${nodeId}`;
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 3000);
+              const resp = await fetch(target, { signal: ctrl.signal });
+              clearTimeout(timer);
+              const parsed = parseIngestedPayload(await resp.text(), resp.headers.get('content-type') ?? '');
+              if (parsed.samples.length < 16) {
+                res.status(422).json({
+                  error: 'OPC-UA REST gateway returned fewer than 16 numeric samples.',
+                  code: 'OPCUA_INSUFFICIENT_SAMPLES',
+                });
+                return;
+              }
+              ch2 = parsed.samples.slice(0, 512);
+              ch1 = parsed.ch1?.slice(0, 512);
+              ch3 = parsed.ch3?.slice(0, 512);
+              signalOrigin = `OPC-UA Bridge (${new URL(opcUrl).hostname})`;
+            } catch (err) {
+              res.status(422).json({
+                error: err instanceof Error ? err.message : 'OPC-UA bridge unreachable',
+                code: 'OPCUA_UNREACHABLE',
+              });
+              return;
+            }
+          } else {
+            res.status(422).json({
+              error:
+                'Direct binary opc.tcp:// requires an OPC-UA REST/MQTT gateway URL (http(s)://...) in endpointUrl or pushing frames to /api/v1/predict/:slug.',
+              code: 'OPCUA_REQUIRES_GATEWAY',
+            });
+            return;
+          }
         } else if (hasCalibratedSignalGenerator(project)) {
           ch2 = generateCalibratedSineFromNode(project, frameNumber, forceAnomaly);
           signalOrigin = 'Calibrated Signal Gen';
         } else {
           res.status(422).json({
             error:
-              'No live signal source active. Connect a Web Serial device, configure a reachable Modbus TCP host, upload a CSV waveform, send samples via HTTP POST, or add the Calibrated Signal Gen block.',
+              'No live signal source active. Connect Web Serial/RS485, configure a reachable Modbus TCP/MQTT/HTTP source, upload a CSV waveform, POST samples to the API, or add the Calibrated Signal Gen block.',
             code: 'NO_LIVE_SIGNAL',
           });
           return;
@@ -736,17 +1056,36 @@ async function startServer() {
     }
   });
 
-  // ---------- Public Deployed HTTP Inference Endpoint ----------
+  // ---------- Public Deployed HTTP Inference Endpoint (JSON / Multi-Channel / CSV / Incremental) ----------
 
-  app.post('/api/v1/predict/:slug', async (req, res) => {
+  const handlePublicPredict = async (req: express.Request, res: express.Response) => {
     try {
       const slug = String(req.params['slug'] ?? '').trim();
       const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        res.status(401).json({ error: 'Missing Bearer API token' });
+      const apiKeyHeader = req.headers['x-api-key'];
+      const queryTok =
+        typeof req.query['token'] === 'string'
+          ? req.query['token']
+          : typeof req.query['api_key'] === 'string'
+          ? req.query['api_key']
+          : '';
+
+      let token = '';
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        token = authHeader.slice('Bearer '.length).trim();
+      } else if (typeof apiKeyHeader === 'string' && apiKeyHeader.trim()) {
+        token = apiKeyHeader.trim();
+      } else if (queryTok.trim()) {
+        token = queryTok.trim();
+      }
+
+      if (!token) {
+        res.status(401).json({
+          error: 'Missing API token. Provide Authorization: Bearer <token>, X-API-Key header, or ?token=.',
+        });
         return;
       }
-      const token = authHeader.slice('Bearer '.length).trim();
+
       const hit = await getProjectBySlugAndToken(slug, token);
       if (!hit) {
         res.status(401).json({ error: 'Invalid API token or project slug' });
@@ -757,21 +1096,61 @@ async function startServer() {
         return;
       }
 
-      const rawSamples = req.body?.samples;
-      if (
-        !Array.isArray(rawSamples) ||
-        rawSamples.length < 16 ||
-        !rawSamples.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))
-      ) {
+      const parserHint =
+        typeof req.headers['x-payload-parser'] === 'string'
+          ? req.headers['x-payload-parser']
+          : typeof req.query['parser'] === 'string'
+          ? req.query['parser']
+          : undefined;
+      const parsed = parseIngestedPayload(req.body, req.headers['content-type'], parserHint);
+
+      let ch2 = parsed.samples;
+      let ch1 = parsed.ch1;
+      let ch3 = parsed.ch3;
+      const maxWin = Math.max(64, Math.min(512, hit.project.windowSize));
+
+      if (parsed.singleTuple) {
+        const bufState = httpSampleRingStore.appendTuple(hit.project.id, parsed.singleTuple, maxWin);
+        if (bufState.samples.length < 16) {
+          res.status(202).json({
+            buffered: true,
+            buffered_count: bufState.samples.length,
+            required: 16,
+          });
+          return;
+        }
+        ch2 = bufState.samples;
+        ch1 = bufState.ch1;
+        ch3 = bufState.ch3;
+      } else if (ch2.length > 0 && ch2.length < 16) {
+        const bufState = httpSampleRingStore.appendBatch(hit.project.id, parsed, maxWin);
+        if (bufState.samples.length < 16) {
+          res.status(202).json({
+            buffered: true,
+            buffered_count: bufState.samples.length,
+            required: 16,
+          });
+          return;
+        }
+        ch2 = bufState.samples;
+        ch1 = bufState.ch1;
+        ch3 = bufState.ch3;
+      }
+
+      if (ch2.length < 16) {
         res.status(400).json({
-          error: 'Body must contain a numeric "samples" array with at least 16 points.',
+          error:
+            'No valid numeric waveform found. Send JSON { samples/data/values/ch2: number[] }, { value }, { accel: [x,y,z] }, or CSV/NDJSON text.',
         });
         return;
       }
 
       const frame = executePipelineGraph({
         project: hit.project,
-        rawSignal: rawSamples.slice(0, 1024),
+        rawSignal: ch2.slice(0, 1024),
+        ch1: ch1?.slice(0, 1024),
+        ch2: ch2.slice(0, 1024),
+        ch3: ch3?.slice(0, 1024),
         frameNumber: Math.floor(Date.now() / 1000),
         prevHistory: liveFrameStore.get(hit.project.id)?.anomalyHistory ?? [],
       });
@@ -783,7 +1162,7 @@ async function startServer() {
         projectId: hit.project.id,
         level: frame.isAnomaly ? 'WARN' : 'INFO',
         source: 'HTTP API',
-        message: `POST /api/v1/predict/${slug} (${rawSamples.length} samples) -> score=${frame.anomalyScore}, class=${frame.predictedClass} (${frame.confidence}%)`,
+        message: `POST ${req.path} (${ch2.length} samples) -> score=${frame.anomalyScore}, class=${frame.predictedClass} (${frame.confidence}%)`,
         isAnomaly: frame.isAnomaly,
         anomalyScore: frame.anomalyScore,
         predictedClass: frame.predictedClass,
@@ -808,7 +1187,10 @@ async function startServer() {
       console.error('Public predict error:', error);
       res.status(500).json({ error: 'Inference execution error' });
     }
-  });
+  };
+
+  app.post('/api/v1/predict/:slug', handlePublicPredict);
+  app.post('/api/v1/ingest/:slug', handlePublicPredict);
 
   // ---------- Data Sources Routes ----------
 
@@ -835,6 +1217,31 @@ async function startServer() {
         return;
       }
 
+      const defaultParserByProtocol: Record<ConnectionProtocol, string> = {
+        'Modbus TCP': 'Int16 BigEndian Scale 0.01',
+        'Modbus RTU': 'UInt16 Modbus RTU CRC16',
+        'MQTT Subscriber (TLS)': 'JSON Path: $.samples[*]',
+        'HTTP Webhook (REST)': 'JSON Path: $.samples[*]',
+        'Web Serial (UART)': 'JSON Path: $.accel[0:2]',
+        'File / Dataset (CSV)': 'CSV Delimited (Header Row 1)',
+      };
+      const rawBaud = Number(req.body?.baudRate);
+      const baudRate =
+        Number.isFinite(rawBaud) && rawBaud > 0
+          ? Math.round(rawBaud)
+          : protocolType === 'Web Serial (UART)'
+          ? 921600
+          : protocolType === 'Modbus RTU'
+          ? 115200
+          : undefined;
+      const rawSlave = Number(req.body?.slaveId);
+      const slaveId =
+        Number.isFinite(rawSlave) && rawSlave >= 0 && rawSlave <= 255
+          ? Math.round(rawSlave)
+          : protocolType === 'Modbus TCP' || protocolType === 'Modbus RTU'
+          ? 1
+          : undefined;
+
       const created = await createUserConnection(req.authUser!.uid, {
         name,
         protocolType,
@@ -847,7 +1254,9 @@ async function startServer() {
         username: String(req.body?.username ?? ''),
         password: String(req.body?.passwordInput ?? ''),
         topicOrRegister: topicOrRegister || 'Default',
-        payloadParser: String(req.body?.payloadParser ?? 'JSON Path: $.accel[0:2]'),
+        payloadParser: String(req.body?.payloadParser ?? '').trim() || defaultParserByProtocol[protocolType] || 'JSON Path: $.samples[*]',
+        baudRate,
+        slaveId,
         latencyMs: 0,
         msgRate: 0,
         verified: false,
@@ -921,7 +1330,7 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid connection ID' });
         return;
       }
-      const conn = await getUserConnectionById(req.authUser!.uid, connId);
+      const conn = await getUserConnectionWithSecret(req.authUser!.uid, connId);
       if (!conn) {
         res.status(404).json({ error: 'Connection not found' });
         return;
@@ -939,66 +1348,98 @@ async function startServer() {
         } else {
           try {
             const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 2000);
-            const resp = await fetch(conn.brokerUrl, { method: 'HEAD', signal: ctrl.signal });
+            const timer = setTimeout(() => ctrl.abort(), 2500);
+            const headers: Record<string, string> = {};
+            const authHeader = buildOutboundAuthHeader(conn.username, conn.passwordPlain);
+            if (authHeader) headers['Authorization'] = authHeader;
+
+            let resp = await fetch(conn.brokerUrl, { method: 'HEAD', headers, signal: ctrl.signal });
+            if (resp.status === 405 || resp.status === 501) {
+              resp = await fetch(conn.brokerUrl, { method: 'GET', headers, signal: ctrl.signal });
+            }
             clearTimeout(timer);
             verified = resp.ok || resp.status < 500;
-            probeDetail = `HTTP ${resp.status} reachable`;
+            probeDetail = authHeader
+              ? `HTTP ${resp.status} reachable (with encrypted credentials)`
+              : `HTTP ${resp.status} reachable`;
           } catch {
             verified = false;
             probeDetail = 'Remote HTTP endpoint unreachable';
           }
         }
-      } else if (conn.protocolType === 'Modbus TCP' || conn.protocolType === 'MQTT Subscriber (TLS)') {
+      } else if (conn.protocolType === 'MQTT Subscriber (TLS)') {
+        const rawUrl = conn.brokerUrl.trim();
+        const cleanedHost = rawUrl
+          .replace(/^(mqtts?|wss?):\/\//i, '')
+          .split('/')[0]
+          .split(':')[0]
+          .toLowerCase();
+        if (!/^(mqtts?|wss?):\/\//i.test(rawUrl) || !cleanedHost) {
+          verified = false;
+          probeDetail = 'MQTT URL must start with mqtt://, mqtts://, ws://, or wss://';
+        } else {
+          try {
+            await assertNonLoopbackHost(cleanedHost);
+            const mqttProbe = await probeMqttBroker({
+              brokerUrl: rawUrl,
+              clientId: conn.clientId,
+              username: conn.username,
+              password: conn.passwordPlain,
+              topic: conn.topicOrRegister,
+            });
+            verified = mqttProbe.ok;
+            probeDetail = mqttProbe.detail;
+          } catch (ssrfErr) {
+            verified = false;
+            probeDetail = ssrfErr instanceof Error ? ssrfErr.message : `Blocked MQTT host (${cleanedHost})`;
+          }
+        }
+      } else if (conn.protocolType === 'Modbus TCP') {
         const cleaned = conn.brokerUrl
           .trim()
-          .replace(/^(mqtts?|modbus|tcp):\/\//i, '')
+          .replace(/^(modbus|tcp):\/\//i, '')
           .split('/')[0];
         const [rawHost, rawPort] = cleaned.split(':');
         const host = (rawHost ?? '').toLowerCase();
-        const defaultPort = conn.protocolType === 'Modbus TCP' ? 502 : conn.brokerUrl.startsWith('mqtts://') ? 8883 : 1883;
-        const port = rawPort ? Number(rawPort) : defaultPort;
+        const port = rawPort ? Number(rawPort) : 502;
 
         if (!host || !Number.isInteger(port) || port <= 0 || port > 65535 || !conn.topicOrRegister.trim()) {
           verified = false;
-          probeDetail = 'Invalid host:port or missing register/topic';
-        } else if (host === 'localhost' || host.endsWith('.local') || (net.isIP(host) && isPrivateOrLoopbackIp(host))) {
-          verified = false;
-          probeDetail = `${host}:${port} is private LAN/local (unreachable from cloud probe; requires local edge gateway)`;
+          probeDetail = 'Invalid host:port or missing register range';
         } else {
           try {
-            const resolved = await dns.lookup(host);
-            if (isPrivateOrLoopbackIp(resolved.address)) {
-              verified = false;
-              probeDetail = `${host} resolves to private IP ${resolved.address}`;
-            } else {
-              verified = await new Promise<boolean>((resolve) => {
-                const socket = net.createConnection({ host: resolved.address, port, timeout: 2200 });
-                socket.once('connect', () => {
-                  socket.destroy();
-                  resolve(true);
-                });
-                socket.once('timeout', () => {
-                  socket.destroy();
-                  resolve(false);
-                });
-                socket.once('error', () => {
-                  socket.destroy();
-                  resolve(false);
-                });
-              });
-              probeDetail = verified
-                ? `TCP handshake succeeded to ${host}:${port}`
-                : `TCP connection timed out or refused at ${host}:${port}`;
-            }
-          } catch {
+            const regSpec = parseRegisterSpec(conn.topicOrRegister);
+            const samples = await readModbusTcpRegisters({
+              host,
+              port,
+              unitId: conn.slaveId ?? 1,
+              functionCode: regSpec.functionCode,
+              startRegister: regSpec.startRegister,
+              count: regSpec.registerCount,
+              scale: 0.01,
+              format: conn.payloadParser,
+            });
+            verified = samples.length >= 1;
+            probeDetail = `Modbus TCP FC0${regSpec.functionCode} verified (${samples.length} registers read from ${host}:${port})`;
+          } catch (err) {
             verified = false;
-            probeDetail = `DNS resolution failed for ${host}`;
+            probeDetail = err instanceof Error ? err.message : `Modbus TCP failed (${host}:${port})`;
           }
         }
       } else if (conn.protocolType === 'File / Dataset (CSV)') {
         const rawPath = conn.brokerUrl.trim();
-        if (rawPath.startsWith('/assets/')) {
+        const uploadedCsvSample =
+          typeof req.body?.csvText === 'string' ? req.body.csvText.trim() : '';
+        if (uploadedCsvSample) {
+          const parsedCsv = parseIngestedPayload(uploadedCsvSample, 'text/csv', conn.payloadParser);
+          if (parsedCsv.samples.length >= 16) {
+            verified = true;
+            probeDetail = `Uploaded CSV verified (${parsedCsv.samples.length} numeric samples parsed)`;
+          } else {
+            verified = false;
+            probeDetail = `Uploaded CSV contains ${parsedCsv.samples.length} numeric samples (requires >= 16)`;
+          }
+        } else if (rawPath.startsWith('/assets/')) {
           const publicDir = path.resolve(process.cwd(), 'public');
           const resolved = path.resolve(publicDir, rawPath.replace(/^\/+/, ''));
           if (resolved.startsWith(publicDir + path.sep) && fs.existsSync(resolved)) {
@@ -1008,9 +1449,29 @@ async function startServer() {
             verified = false;
             probeDetail = `Dataset file not found at ${rawPath}`;
           }
+        } else if (rawPath.startsWith('http://') || rawPath.startsWith('https://')) {
+          const check = await safeValidateWebhookUrl(rawPath);
+          if (!check.ok) {
+            verified = false;
+            probeDetail = check.reason ?? 'Blocked remote CSV URL';
+          } else {
+            try {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 2500);
+              const resp = await fetch(rawPath, { method: 'HEAD', signal: ctrl.signal });
+              clearTimeout(timer);
+              verified = resp.ok;
+              probeDetail = resp.ok
+                ? `Remote CSV verified (HTTP ${resp.status})`
+                : `Remote CSV unreachable (HTTP ${resp.status})`;
+            } catch {
+              verified = false;
+              probeDetail = 'Remote CSV URL unreachable';
+            }
+          }
         } else {
           verified = false;
-          probeDetail = 'No workspace dataset path configured — use Load CSV to upload a local file.';
+          probeDetail = 'No workspace or HTTPS CSV path configured — use Load CSV to upload a local file.';
         }
       } else {
         // Web Serial (UART) / Modbus RTU require browser/local hardware port selection
@@ -1018,7 +1479,7 @@ async function startServer() {
         verified = hasConfig;
         probeDetail = hasConfig
           ? `${conn.protocolType} interface parameters validated (attach physical port via Web Serial on Canvas)`
-          : 'Missing port/device path or parser configuration';
+          : 'Missing port/device path or register/parser configuration';
       }
 
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));

@@ -8,6 +8,7 @@ interface SerialPortLike {
   open: (options: { baudRate: number }) => Promise<void>;
   close: () => Promise<void>;
   readable: ReadableStream<Uint8Array> | null;
+  writable: WritableStream<Uint8Array> | null;
 }
 
 export function isWebSerialSupported(): boolean {
@@ -95,28 +96,51 @@ export async function connectWebSerialStream(opts: {
               if (!line) continue;
               if (line.startsWith('{')) {
                 try {
-                  const obj = JSON.parse(line) as {
-                    samples?: unknown;
-                    value?: unknown;
-                    ch1?: unknown;
-                    ch2?: unknown;
-                    ch3?: unknown;
-                  };
-                  if (Array.isArray(obj.samples)) {
-                    const nums = obj.samples
-                      .map(Number)
-                      .filter((n) => Number.isFinite(n));
+                  const obj = JSON.parse(line) as Record<string, unknown>;
+                  const chanObj =
+                    obj['channels'] && typeof obj['channels'] === 'object'
+                      ? (obj['channels'] as Record<string, unknown>)
+                      : obj;
+                  const arrCandidate =
+                    obj['samples'] ?? obj['data'] ?? obj['values'] ?? obj['vibration'] ?? obj['signal'];
+
+                  if (Array.isArray(arrCandidate)) {
+                    const nums = arrCandidate.map(Number).filter((n) => Number.isFinite(n));
                     if (nums.length >= 16) {
                       opts.onWindow(nums.slice(0, winLen));
                     }
-                  } else if (typeof obj.ch2 === 'number' && Number.isFinite(obj.ch2)) {
+                  } else if (Array.isArray(chanObj['ch2'])) {
+                    const c2 = (chanObj['ch2'] as unknown[]).map(Number).filter((n) => Number.isFinite(n));
+                    const c1 = Array.isArray(chanObj['ch1'])
+                      ? (chanObj['ch1'] as unknown[]).map(Number).filter((n) => Number.isFinite(n))
+                      : undefined;
+                    const c3 = Array.isArray(chanObj['ch3'])
+                      ? (chanObj['ch3'] as unknown[]).map(Number).filter((n) => Number.isFinite(n))
+                      : undefined;
+                    if (c2.length >= 16) {
+                      opts.onWindow(
+                        c2.slice(0, winLen),
+                        c1 && c1.length === c2.length ? c1.slice(0, winLen) : undefined,
+                        c3 && c3.length === c2.length ? c3.slice(0, winLen) : undefined
+                      );
+                    }
+                  } else if (Array.isArray(obj['accel']) && obj['accel'].length === 3) {
+                    const [x, y, z] = obj['accel'].map(Number);
+                    if (Number.isFinite(y)) {
+                      pushSampleTuple(
+                        y,
+                        Number.isFinite(x) ? x : undefined,
+                        Number.isFinite(z) ? z : undefined
+                      );
+                    }
+                  } else if (typeof chanObj['ch2'] === 'number' && Number.isFinite(chanObj['ch2'])) {
                     pushSampleTuple(
-                      obj.ch2,
-                      typeof obj.ch1 === 'number' && Number.isFinite(obj.ch1) ? obj.ch1 : undefined,
-                      typeof obj.ch3 === 'number' && Number.isFinite(obj.ch3) ? obj.ch3 : undefined
+                      chanObj['ch2'],
+                      typeof chanObj['ch1'] === 'number' && Number.isFinite(chanObj['ch1']) ? chanObj['ch1'] : undefined,
+                      typeof chanObj['ch3'] === 'number' && Number.isFinite(chanObj['ch3']) ? chanObj['ch3'] : undefined
                     );
-                  } else if (typeof obj.value === 'number' && Number.isFinite(obj.value)) {
-                    pushSampleTuple(obj.value);
+                  } else if (typeof obj['value'] === 'number' && Number.isFinite(obj['value'])) {
+                    pushSampleTuple(obj['value']);
                   }
                 } catch {
                   // Ignore partial JSON frames
@@ -158,6 +182,177 @@ export async function connectWebSerialStream(opts: {
     baudRate: opts.baudRate,
     disconnect: async () => {
       cancelled = true;
+      try {
+        await reader?.cancel();
+      } catch {
+        // ignore cancel error
+      }
+      try {
+        await port.close();
+      } catch {
+        // ignore close error
+      }
+      opts.onClose?.();
+    },
+  };
+}
+
+function modbusCrc16(buf: Uint8Array, len: number): number {
+  let crc = 0xffff;
+  for (let pos = 0; pos < len; pos++) {
+    crc ^= buf[pos];
+    for (let i = 8; i !== 0; i--) {
+      if ((crc & 0x0001) !== 0) {
+        crc >>= 1;
+        crc ^= 0xa001;
+      } else {
+        crc >>= 1;
+      }
+    }
+  }
+  return crc;
+}
+
+/**
+ * Polls real binary Modbus RTU frames (FC 0x03/0x04 + CRC-16) over a USB-RS485 Web Serial port.
+ */
+export async function connectModbusRtuSerialStream(opts: {
+  baudRate: number;
+  slaveId: number;
+  functionCode?: 3 | 4;
+  startRegister: number;
+  registerCount: number;
+  scale: number;
+  format?: string;
+  pollIntervalMs?: number;
+  onWindow: (samples: number[]) => void;
+  onError: (msg: string) => void;
+  onClose?: () => void;
+}): Promise<WebSerialStreamSession> {
+  const nav = navigator as Navigator & {
+    serial?: {
+      requestPort: () => Promise<SerialPortLike>;
+    };
+  };
+  if (!nav.serial?.requestPort) {
+    throw new Error('Web Serial API is not supported in this browser/context.');
+  }
+
+  const port = await nav.serial.requestPort();
+  await port.open({ baudRate: opts.baudRate });
+
+  let cancelled = false;
+  const slaveId = Math.max(1, Math.min(247, Math.round(opts.slaveId)));
+  const fc = opts.functionCode === 4 ? 4 : 3;
+  const startReg = Math.max(0, Math.min(65535, Math.round(opts.startRegister)));
+  const regCount = Math.max(16, Math.min(125, Math.round(opts.registerCount)));
+  const pollMs = Math.max(200, opts.pollIntervalMs ?? 600);
+
+  const reqFrame = new Uint8Array(8);
+  reqFrame[0] = slaveId;
+  reqFrame[1] = fc;
+  reqFrame[2] = (startReg >> 8) & 0xff;
+  reqFrame[3] = startReg & 0xff;
+  reqFrame[4] = (regCount >> 8) & 0xff;
+  reqFrame[5] = regCount & 0xff;
+  const crc = modbusCrc16(reqFrame, 6);
+  reqFrame[6] = crc & 0xff;
+  reqFrame[7] = (crc >> 8) & 0xff;
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const rxBuf: number[] = [];
+
+  const readLoop = async () => {
+    try {
+      while (!cancelled && port.readable) {
+        reader = port.readable.getReader();
+        try {
+          while (!cancelled) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            for (const b of value) rxBuf.push(b);
+            if (rxBuf.length > 4096) rxBuf.splice(0, rxBuf.length - 1024);
+
+            while (rxBuf.length >= 5) {
+              if (rxBuf[0] !== slaveId || (rxBuf[1] !== fc && rxBuf[1] !== (fc | 0x80))) {
+                rxBuf.shift();
+                continue;
+              }
+              if ((rxBuf[1] & 0x80) !== 0) {
+                const exCode = rxBuf[2];
+                rxBuf.splice(0, 5);
+                opts.onError(`Modbus RTU slave ${slaveId} returned exception 0x${exCode.toString(16)}`);
+                continue;
+              }
+              const byteCount = rxBuf[2];
+              const totalLen = 3 + byteCount + 2;
+              if (rxBuf.length < totalLen) break;
+
+              const frame = new Uint8Array(rxBuf.slice(0, totalLen));
+              const expectedCrc = modbusCrc16(frame, totalLen - 2);
+              const actualCrc = frame[totalLen - 2] | (frame[totalLen - 1] << 8);
+              rxBuf.splice(0, totalLen);
+              if (expectedCrc !== actualCrc) continue;
+
+              const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+              const samples: number[] = [];
+              const fmt = (opts.format ?? 'int16').toLowerCase();
+              if (fmt.includes('float32')) {
+                for (let i = 0; i + 3 < byteCount; i += 4) {
+                  const v = view.getFloat32(3 + i, fmt.includes('le'));
+                  samples.push(Number.isFinite(v) ? v * opts.scale : 0);
+                }
+              } else if (fmt.includes('uint16')) {
+                for (let i = 0; i + 1 < byteCount; i += 2) {
+                  samples.push(view.getUint16(3 + i, false) * opts.scale);
+                }
+              } else {
+                for (let i = 0; i + 1 < byteCount; i += 2) {
+                  samples.push(view.getInt16(3 + i, false) * opts.scale);
+                }
+              }
+              if (samples.length >= 16) {
+                opts.onWindow(samples);
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+          reader = null;
+        }
+      }
+    } catch (err) {
+      if (!cancelled) {
+        opts.onError(err instanceof Error ? err.message : 'Modbus RTU stream error');
+      }
+    } finally {
+      if (!cancelled) opts.onClose?.();
+    }
+  };
+
+  const pollOnce = async () => {
+    if (cancelled || !port.writable) return;
+    const writer = port.writable.getWriter();
+    try {
+      await writer.write(reqFrame);
+    } finally {
+      writer.releaseLock();
+    }
+  };
+
+  void readLoop();
+  void pollOnce();
+  const pollTimer = window.setInterval(() => {
+    void pollOnce();
+  }, pollMs);
+
+  return {
+    portName: `RS485 Slave ${slaveId} @ ${opts.baudRate} baud`,
+    baudRate: opts.baudRate,
+    disconnect: async () => {
+      cancelled = true;
+      window.clearInterval(pollTimer);
       try {
         await reader?.cancel();
       } catch {
